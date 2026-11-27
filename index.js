@@ -12,7 +12,7 @@ import { createKanbanBridge, parseBoard } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 
 export const name = 'dsh-director'
-export const inject = ['tools', 'systemPrompt', 'webServer']
+export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
 
 /** Harness tools that create agents outside the Director pool. */
 const RAW_SPAWN_TOOLS = new Set([
@@ -88,6 +88,8 @@ async function readBody(req, limit = 1_000_000) {
 
 export function apply(ctx, config = {}) {
   const company = createCompany({ home: config.home })
+  // Resolved once through the declared injection; guards and workers both need it.
+  const subagents = ctx.subagents
   // Bundle config may pin defaults (for example `enforceGlobalSpawn: false` in a
   // restricted profile). Only keys the company already knows are accepted.
   const overrides = Object.fromEntries(
@@ -254,32 +256,52 @@ export function apply(ctx, config = {}) {
 
   // ------------------------------------------------------------- spawn helpers
 
-  function resolveModel(agent) {
-    const model = agent?.model ?? {}
-    if (!model.provider && !model.model) return { options: undefined, problem: null }
-    if (company.config.freeOnly && !company.config.allowedProviders.includes(model.provider)) {
+  // Worker route: the owner decides once per session. With no explicit choice a
+  // worker inherits the spawning agent's provider, model and reasoning effort,
+  // which is what the harness does when agentOptions is omitted entirely.
+  function explicitChoice(agent, override) {
+    if (override && (override.provider || override.model)) {
+      return { provider: override.provider ?? '', model: override.model ?? '', reasoningEffort: override.reasoningEffort ?? '' }
+    }
+    const policy = company.config.workerModelPolicy
+    if (policy === 'inherit') return null
+    if (policy === 'explicit') {
+      const pinned = company.config.workerModel ?? {}
+      if (pinned.provider || pinned.model) return { ...pinned, reasoningEffort: '' }
+    }
+    const own = agent?.model ?? {}
+    if (own.provider || own.model) return { ...own }
+    return null
+  }
+
+  function resolveModel(agent, override) {
+    const choice = explicitChoice(agent, override)
+    if (!choice) return { options: undefined, inherited: true, problem: null }
+    if (company.config.freeOnly && !company.config.allowedProviders.includes(choice.provider)) {
       return {
         options: undefined,
-        problem: `free-only mode: provider "${model.provider || '(empty)'}" is not in the allowed provider list (${company.config.allowedProviders.join(', ') || 'empty'}). Set it with director_config or clear the agent model.`,
+        inherited: false,
+        problem: `free-only mode: provider "${choice.provider || '(empty)'}" is not in the allowed provider list (${company.config.allowedProviders.join(', ') || 'empty'}). Name an allowed provider, or turn freeOnly off.`,
       }
     }
     return {
       options: {
-        ...(model.provider ? { provider: model.provider } : {}),
-        ...(model.model ? { model: model.model } : {}),
-        ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
+        ...(choice.provider ? { provider: choice.provider } : {}),
+        ...(choice.model ? { model: choice.model } : {}),
+        ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
       },
+      inherited: false,
       problem: null,
     }
   }
 
-  async function startWorker(parentAgent, task, agent, signal) {
+  async function startWorker(parentAgent, task, agent, signal, override) {
     const subagents = ctx.subagents
     // The automatic pump needs a parent agent for later spawns even when the
     // session-start hook has not run yet (tests, resumed processes).
     if (!ceoBySession.has(sessionIdOf(parentAgent))) ceoBySession.set(sessionIdOf(parentAgent), parentAgent)
     if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
-    const model = resolveModel(agent)
+    const model = resolveModel(agent, override)
     if (model.problem) throw new Error(model.problem)
     const reservation = company.acquire({
       agentId: agent.id,
@@ -303,7 +325,7 @@ export function apply(ctx, config = {}) {
       })
       company.attachChild(reservation.worker.id, started.childId)
       company.updateTask(task.id, { assignee: `${agent.id}:${started.childId}` }, 'ceo')
-      company.logEvent('worker/spawned', { workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
+      company.logEvent('worker/spawned', { model: model.inherited ? 'inherit' : model.options, workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
       return { queued: false, worker: reservation.worker, childId: started.childId, name: started.name, taskId: task.id }
     } catch (error) {
       company.release(reservation.worker.id, { status: 'failed' })
@@ -370,6 +392,9 @@ export function apply(ctx, config = {}) {
       type: 'object',
       properties: {
         agent: { type: 'string', description: 'Specialist id from director_agents, e.g. coder, qa, architect.' },
+        provider: { type: 'string', description: 'Optional provider for this worker only. Omit to inherit the session route (or follow workerModelPolicy).' },
+        model: { type: 'string', description: 'Optional model id for this worker only, e.g. "deepseek-v4.1-flash". Omit to inherit the session route.' },
+        reasoningEffort: { type: 'string', description: 'Optional reasoning effort for this worker only.' },
         task: { type: 'string', description: 'The full assignment: objective, context, constraints, files in scope and the expected deliverable.' },
         subject: { type: 'string', description: 'Short task title for the board.' },
         priority: { type: 'string', enum: ['high', 'normal', 'low'] },
@@ -400,7 +425,11 @@ export function apply(ctx, config = {}) {
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
       }, 'ceo')
-      const started = await startWorker(exec.agent, task, agent, exec.signal)
+      const started = await startWorker(exec.agent, task, agent, exec.signal, {
+        provider: args.provider,
+        model: args.model,
+        reasoningEffort: args.reasoningEffort,
+      })
       void syncKanban(company.getTask(task.id), exec.agent, 'spawn')
       if (started.queued) {
         company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
@@ -680,16 +709,37 @@ export function apply(ctx, config = {}) {
   })
 
   // Shell-level policy: the company owns the merge gate and the default branch,
-  // so a session cannot talk its way past either one with a command.
+  // so a session cannot talk its way past either one with a command. Merging is
+  // reserved for the session root (its CEO); a specialist agent cannot merge,
+  // and no session may push straight to the default branch.
   const SHELL_TOOLS = new Set(['bash', 'shell', 'terminal', 'run_terminal_cmd'])
+
+  function isSessionRoot(agent) {
+    if (!agent) return false
+    try {
+      if (!subagents?.rootOf) return false
+      return subagents.rootOf(agent) === agent
+    } catch {
+      return false
+    }
+  }
+
   ctx.tools.guard(exec => {
     if (!SHELL_TOOLS.has(exec.name)) return undefined
     const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
     if (!command) return undefined
-    if (/\bgh\s+pr\s+merge\b/.test(command) && company.config.mergePolicy !== 'auto') {
-      return {
-        reason: `Director merge policy is "${company.config.mergePolicy}": a session cannot merge a pull request itself. Confirm every gate and ask the owner, or set mergePolicy to "auto" deliberately.`,
-        info: { code: 'DIRECTOR_MERGE_POLICY' },
+    if (/\bgh\s+pr\s+merge\b/.test(command)) {
+      if (!isSessionRoot(exec.agent)) {
+        return {
+          reason: 'Only the session CEO may merge a pull request. Finish the work, report to the CEO and let it run the merge gate.',
+          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
+        }
+      }
+      if (company.config.mergePolicy === 'never') {
+        return {
+          reason: 'Director merge policy is "never": this company does not merge pull requests automatically or on request.',
+          info: { code: 'DIRECTOR_MERGE_POLICY' },
+        }
       }
     }
     if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !company.config.allowDirectPush) {

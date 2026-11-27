@@ -219,11 +219,15 @@ window.__ModuleLoader__.load({
         freeOnly: state.config.freeOnly,
         allowedProviders: (state.config.allowedProviders ?? []).join(', '),
         queuePolicy: state.config.queuePolicy,
+        workerModelPolicy: state.config.workerModelPolicy ?? 'ask',
+        workerProvider: state.config.workerModel?.provider ?? '',
+        workerModelId: state.config.workerModel?.model ?? '',
       })
       const [saved, setSaved] = useState(false)
       const incoming = JSON.stringify([
         state.config.maxWorkers, state.config.mergePolicy, state.config.enforceGlobalSpawn,
         state.config.freeOnly, state.config.allowedProviders, state.config.queuePolicy,
+        state.config.workerModelPolicy, state.config.workerModel?.provider, state.config.workerModel?.model,
       ])
       const edit = patch => {
         setDirty(true)
@@ -239,6 +243,9 @@ window.__ModuleLoader__.load({
           freeOnly: state.config.freeOnly,
           allowedProviders: (state.config.allowedProviders ?? []).join(', '),
           queuePolicy: state.config.queuePolicy,
+          workerModelPolicy: state.config.workerModelPolicy ?? 'ask',
+          workerProvider: state.config.workerModel?.provider ?? '',
+          workerModelId: state.config.workerModel?.model ?? '',
         }))
       }, [incoming])
       const save = async () => {
@@ -246,6 +253,7 @@ window.__ModuleLoader__.load({
           ...draft,
           maxWorkers: Number(draft.maxWorkers),
           allowedProviders: String(draft.allowedProviders).split(',').map(item => item.trim()).filter(Boolean),
+          workerModel: { provider: draft.workerProvider, model: draft.workerModelId },
         } })
         setSaved(true)
         setDirty(false)
@@ -264,6 +272,15 @@ window.__ModuleLoader__.load({
                 onClick: () => edit({ maxWorkers: Math.max(1, Math.min(64, Number(draft.maxWorkers) + delta)) }),
               }, delta > 0 ? `+${delta}` : String(delta))))),
           h('div', { style: { fontSize: 12, color: C.muted, marginTop: 8 } }, 'Lowering the limit does not kill running workers: they finish and no new worker starts until the active count is below the limit. Raising it takes effect immediately; use director_pump or the CEO turn to start queued work.')),
+        h(Section, { title: 'Worker model' },
+          h('div', { style: { display: 'grid', gap: 8 } },
+            h('div', null, h('label', { style: label }, 'Who decides'), h('select', { style: { ...input, width: 420 }, value: draft.workerModelPolicy, onChange: event => edit({ workerModelPolicy: event.target.value }) },
+              h('option', { value: 'ask' }, 'Ask the owner once per session, then remember the answer'),
+              h('option', { value: 'inherit' }, 'Always inherit the session route (provider, model, effort)'),
+              h('option', { value: 'explicit' }, 'Always use the pinned model below'))),
+            h('div', null, h('label', { style: label }, 'Pinned provider'), h('input', { style: { ...input, width: 280 }, value: draft.workerProvider, placeholder: 'e.g. deepseek', onChange: event => edit({ workerProvider: event.target.value }) })),
+            h('div', null, h('label', { style: label }, 'Pinned model'), h('input', { style: { ...input, width: 320 }, value: draft.workerModelId, placeholder: 'e.g. deepseek-v4.1-flash', onChange: event => edit({ workerModelId: event.target.value }) })),
+            h('div', { style: { fontSize: 12, color: C.muted } }, 'With "ask" (the default), a worker inherits this session route unless the owner names another model; "up to you" means inheritance. A model named per spawn overrides all three modes.'))),
         h(Section, { title: 'Policy' },
           h('div', { style: { display: 'grid', gap: 8 } },
             h('div', null, h('label', { style: label }, 'Merge policy'), h('select', { style: { ...input, width: 280 }, value: draft.mergePolicy, onChange: event => edit({ mergePolicy: event.target.value }) },

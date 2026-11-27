@@ -33,6 +33,10 @@ A raw spawn tool (`subagent`, `subagent_fork`, `workflow`, `summon_expert`, `sum
 
 `gh pr merge` was attempted while `mergePolicy` is `manual` or `never`. Confirm the gates (CI, `pr-check`, QA, no conflicts), report to the owner, and let the owner merge — or deliberately set `mergePolicy: "auto"` when the company is trusted to merge on green.
 
+## A command was refused with `DIRECTOR_MERGE_AUTHORITY`
+
+Only the session root may merge. A worker — a specialist session spawned by the CEO — is refused, even under `mergePolicy: "auto"`. The CEO is the session the owner talks to; it runs the merge itself after the gates pass. Do not grant a worker a merge path: a merge is where the company's work becomes the repository's history, so the authority stays with the session the owner can hold responsible.
+
 ## A command was refused with `DIRECTOR_PROTECTED_BRANCH`
 
 `git push` targeted `main`/`master`. Create a branch and open a pull request. `allowDirectPush: true` exists for an explicitly authorised emergency and should be turned back off afterwards.

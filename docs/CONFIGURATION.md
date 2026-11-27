@@ -17,7 +17,9 @@ All values live in `$DSH_HOME/director/company.json` and are changed either thro
 | `staleAfterMs` | `300000` | A worker whose heartbeat is older than this is reported as stale. |
 | `mergePolicy` | `"manual"` | `manual` and `never` deny `gh pr merge` via the shell guard; `auto` allows it. |
 | `allowDirectPush` | `false` | When false, `git push … main`/`master` is denied. Enable only for an authorised emergency. |
-| `freeOnly` | `true` | When true, `director_spawn` rejects an agent model whose provider is not in `allowedProviders`. |
+| `freeOnly` | `false` | When true, `director_spawn` rejects an explicit agent model whose provider is not in `allowedProviders`. It never affects the inherited session route. |
+| `workerModelPolicy` | `"ask"` | How the CEO picks a worker's route: `ask` (ask the owner once per session), `inherit` (always the session route), `explicit` (always `workerModel`). |
+| `workerModel` | `{ "provider": "", "model": "" }` | Route used when the policy is `explicit` or the owner names one model. Empty strings mean "inherit". |
 | `allowedProviders` | `[]` | Provider allow-list for free-only mode. Empty means "no provider explicitly allowed" for pinned models; the session route is still usable when the agent has no model. |
 | `sessionIsolation` | `true` | Keeps session memory and task lists scoped to their session. |
 | `memoryRetentionDays` | `90` | Advisory retention for memory cleanup; Director does not delete memory automatically. |
@@ -116,7 +118,8 @@ Writes are versioned under `history/`. The worker prompt includes company, proje
 Two guards are registered on the plugin scope:
 
 1. **Spawn guard** — code `DIRECTOR_WORKER_POOL`. Denies `subagent`, `subagent_fork`, `workflow`, `summon_expert`, `summon_experts`, `spawn_teammate`, `agent_teams_create`, `agent_teams_add_member`, `team_task_create` while `enforceGlobalSpawn` is true.
-2. **Shell policy guard** — codes `DIRECTOR_MERGE_POLICY` and `DIRECTOR_PROTECTED_BRANCH`. Inspects the `command` argument of `bash`, `shell`, `terminal` and `run_terminal_cmd`.
+2. **Merge authority guard** — code `DIRECTOR_MERGE_AUTHORITY`. A merge command is allowed only from the session root, where `subagents.rootOf(agent) === agent`. A specialist's attempt is refused before dispatch, whatever the merge policy says.
+3. **Shell policy guard** — codes `DIRECTOR_MERGE_POLICY` and `DIRECTOR_PROTECTED_BRANCH`. Inspects the `command` argument of `bash`, `shell`, `terminal` and `run_terminal_cmd`. A merge command is denied under `mergePolicy: "manual"` and `"never"`; a push at the default branch is denied unless `allowDirectPush` is true.
 
 A denial is returned to the model as the tool result; nothing is executed.
 
