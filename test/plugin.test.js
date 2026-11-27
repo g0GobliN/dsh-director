@@ -74,6 +74,8 @@ function harness(options = {}) {
       // CEO prompt section can be asserted on both sides.
       rootOf: agent => agent.root ?? agent,
       async startActivation(spec) {
+        state.activations ??= []
+        state.activations.push({ name: spec.name, agentOptions: spec.agentOptions })
         state.children += 1
         const childId = `child-${state.children}`
         spec.signal?.throwIfAborted?.()
@@ -136,13 +138,21 @@ test('the guard denies raw spawn tools while the pool is enforced', () => {
   assert.equal(state.guard({ name: 'director_spawn' }), undefined)
 })
 
-test('the shell guard blocks merges until the policy allows them', async () => {
+test('only the session root may merge, and never under a "never" policy', async () => {
   const { state } = harness()
-  const denied = state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } })
-  assert.equal(denied.info.code, 'DIRECTOR_MERGE_POLICY')
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
-  await toolOf(state, 'director_config').execute({ action: 'set', patch: { mergePolicy: 'auto' } }, {})
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }), undefined)
+  const root = sessionAgent('session-root')
+  const worker = { ...sessionAgent('session-root'), id: 'agent-specialist', root }
+  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }
+
+  const specialist = state.guard({ ...merge, agent: worker })
+  assert.equal(specialist.info.code, 'DIRECTOR_MERGE_AUTHORITY')
+  assert.match(specialist.reason, /session CEO/)
+
+  assert.equal(state.guard({ ...merge, agent: root }), undefined)
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' }, agent: root }), undefined)
+
+  await toolOf(state, 'director_config').execute({ action: 'set', patch: { mergePolicy: 'never' } }, {})
+  assert.equal(state.guard({ ...merge, agent: root }).info.code, 'DIRECTOR_MERGE_POLICY')
 })
 
 test('the shell guard refuses a direct push to the default branch', async () => {
@@ -187,6 +197,32 @@ test('the CEO prompt section only renders for the session root', () => {
   assert.match(text, /worker/i)
   // rootOf returns the same object for the root; a different agent is not a root
   assert.equal(state.sections[0].text({ scope: worker }), '')
+})
+
+test('a worker inherits the session route unless the owner names a model', async () => {
+  const { state } = harness({ freeOnly: false })
+  const spawn = toolOf(state, 'director_spawn')
+  const root = sessionAgent('session-route')
+  await spawn.execute({ agent: 'coder', task: 'Implement the endpoint.' }, { agent: root, signal: new AbortController().signal })
+  assert.equal(state.activations.at(-1).agentOptions, undefined, 'no agentOptions means inherit the session route')
+
+  await spawn.execute({ agent: 'qa', task: 'Verify it.', model: 'deepseek-v4.1-flash', provider: 'deepseek' }, { agent: root, signal: new AbortController().signal })
+  const chosen = state.activations.at(-1).agentOptions
+  assert.equal(chosen.provider, 'deepseek')
+  assert.equal(chosen.model, 'deepseek-v4.1-flash')
+})
+
+test('explicit worker models honour free-only mode', async () => {
+  const { state } = harness({ freeOnly: true, allowedProviders: ['openrouter'] })
+  const spawn = toolOf(state, 'director_spawn')
+  const root = sessionAgent('session-free')
+  await assert.rejects(
+    () => spawn.execute({ agent: 'coder', task: 'x', provider: 'deepseek', model: 'deepseek-v4.1-flash' }, { agent: root, signal: new AbortController().signal }),
+    /free-only mode/,
+  )
+  const allowed = await spawn.execute({ agent: 'coder', task: 'y', provider: 'openrouter', model: 'free/model' }, { agent: root, signal: new AbortController().signal })
+  assert.equal(allowed.queued, false)
+  assert.equal(state.activations.at(-1).agentOptions.provider, 'openrouter')
 })
 
 test('spawn fills the pool, queues the overflow and resumes on release', async () => {

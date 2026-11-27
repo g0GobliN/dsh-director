@@ -15,9 +15,11 @@ All values live in `$DSH_HOME/director/company.json` and are changed either thro
 | `queuePolicy` | `"priority-fifo"` | Queue order: priority first, then creation time. |
 | `taskTimeoutMs` | `1800000` | Worker timeout budget used by the CEO when it decides a task is stuck. |
 | `staleAfterMs` | `300000` | A worker whose heartbeat is older than this is reported as stale. |
-| `mergePolicy` | `"manual"` | `manual` and `never` deny `gh pr merge` via the shell guard; `auto` allows it. |
+| `mergePolicy` | `"manual"` | `auto` lets the session CEO merge on green; `manual` also lets the CEO merge, but only after the owner confirms; `never` denies every merge. A worker session is refused in all three. |
 | `allowDirectPush` | `false` | When false, `git push … main`/`master` is denied. Enable only for an authorised emergency. |
-| `freeOnly` | `true` | When true, `director_spawn` rejects an agent model whose provider is not in `allowedProviders`. |
+| `freeOnly` | `true` | When true, `director_spawn` rejects an *explicit* model whose provider is not in `allowedProviders`. It never affects an inherited session route, which is the default. |
+| `workerModelPolicy` | `"ask"` | How the CEO picks a worker's route: `ask` (the CEO asks once per session; inheritance until an answer names a model), `inherit` (always the session route), `explicit` (always `workerModel`, falling back to inheritance while it is empty). The tool does not prompt on its own — the asking is part of the CEO prompt. |
+| `workerModel` | `{ "provider": "", "model": "" }` | Route used when the policy is `explicit` or the owner names one model. Empty strings mean "inherit". |
 | `allowedProviders` | `[]` | Provider allow-list for free-only mode. Empty means "no provider explicitly allowed" for pinned models; the session route is still usable when the agent has no model. |
 | `sessionIsolation` | `true` | Keeps session memory and task lists scoped to their session. |
 | `memoryRetentionDays` | `90` | Advisory retention for memory cleanup; Director does not delete memory automatically. |
@@ -116,7 +118,8 @@ Writes are versioned under `history/`. The worker prompt includes company, proje
 Two guards are registered on the plugin scope:
 
 1. **Spawn guard** — code `DIRECTOR_WORKER_POOL`. Denies `subagent`, `subagent_fork`, `workflow`, `summon_expert`, `summon_experts`, `spawn_teammate`, `agent_teams_create`, `agent_teams_add_member`, `team_task_create` while `enforceGlobalSpawn` is true.
-2. **Shell policy guard** — codes `DIRECTOR_MERGE_POLICY` and `DIRECTOR_PROTECTED_BRANCH`. Inspects the `command` argument of `bash`, `shell`, `terminal` and `run_terminal_cmd`.
+2. **Merge authority guard** — code `DIRECTOR_MERGE_AUTHORITY`. A merge command is allowed only from the session root, where `subagents.rootOf(agent) === agent`. A specialist's attempt is refused before dispatch, whatever the merge policy says.
+3. **Shell policy guard** — codes `DIRECTOR_MERGE_POLICY` and `DIRECTOR_PROTECTED_BRANCH`. Inspects the `command` argument of `bash`, `shell`, `terminal` and `run_terminal_cmd`. A merge command is denied under `mergePolicy: "manual"` and `"never"`; a push at the default branch is denied unless `allowDirectPush` is true.
 
 A denial is returned to the model as the tool result; nothing is executed.
 

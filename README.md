@@ -78,7 +78,7 @@ with `director_config`. The CEO is not a worker and is never counted.
 | Tool | Purpose |
 | --- | --- |
 | `director_status` | company, pool, queue, workers and recent activity |
-| `director_spawn` | assign a task to a specialist and start it, respecting the limit |
+| `director_spawn` | assign a task to a specialist and start it, respecting the limit; optional `provider`/`model` name that worker's route |
 | `director_pump` | start the highest-priority queued task in a free slot |
 | `director_task` | create, update, list or inspect tasks |
 | `director_agents` | list, create, clone, edit, enable or delete specialists |
@@ -148,8 +148,12 @@ plugin from loading.
 
 - The company cannot disable its own guards, change the merge policy, touch
   approvals, or raise the worker limit beyond `selfImprove.maxWorkerCeiling`.
-- `git push` to a default branch is denied unless `allowDirectPush` is set;
-  `gh pr merge` is denied unless `mergePolicy` is `auto`.
+- A push to a default branch is denied unless `allowDirectPush` is set.
+- A merge command is refused for every worker session: only the session CEO
+  may merge, and only when `mergePolicy` is `auto` (and never under `never`).
+- Workers inherit the session's provider, model and reasoning effort unless the
+  owner names a model for that worker. Nothing is silently downgraded to a free
+  route.
 - Deleting an agent never deletes its history; the CEO is protected.
 - Memory is scoped, and workers only read the scopes their assignment includes.
 
@@ -159,7 +163,7 @@ plugin from loading.
 npm test
 ```
 
-The suite runs 52 tests over the engine, the host plugin, the client bundle, the
+The suite runs 54 tests over the engine, the host plugin, the client bundle, the
 kanban projection and the improvement ledger, with no external services: the
 harness context, the kanban tools and the browser module loader are simulated.
 
