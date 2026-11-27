@@ -207,3 +207,25 @@ test('a rendered add-list answer resolves the new column by diff', async () => {
   assert.equal(ids.get('review'), 'c3')
   assert.equal(ids.get('cancelled'), 'c5')
 })
+
+test('a created list id that the answer board does not title is not trusted', async () => {
+  const columns = []
+  let next = 1
+  const call = async (name, args) => {
+    if (name === 'kanban_get') return { board: { columns: [...columns] }, message: 'Board loaded' }
+    if (name === 'kanban_add_column') {
+      const created = { id: `c${next++}`, title: args.title }
+      columns.push(created)
+      // The answer carries an id that belongs to no column of the board.
+      return { id: 'wrong-id', board: { columns: [...columns] }, message: `List added: "${args.title}"` }
+    }
+    return { ok: true }
+  }
+  const ids = await createKanbanBridge({ call }).ensureColumns()
+  assert.equal(ids.get('todo'), 'c1')
+})
+
+test('an ambiguous column title is not resolved to one column', () => {
+  const answer = { board: { columns: [{ id: 'c1', title: 'Todo' }, { id: 'c9', title: 'Todo' }] } }
+  assert.equal(columnIdOf(answer, 'Todo'), undefined)
+})
