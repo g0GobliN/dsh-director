@@ -39,7 +39,7 @@ function harness(options = {}) {
         return () => {}
       },
       async execute({ calls }) {
-        const parsed = calls.map(call => ({ call, args: JSON.parse(call.arguments) }))
+        const parsed = calls.map(call => ({ call, args: argsOf(call) }))
         state.executed.push(...parsed.map(item => ({ name: item.call.name, args: item.args })))
         return {
           results: parsed.map(({ call, args }) => ({
@@ -101,6 +101,17 @@ function boardEnvelope(kanban, extra = {}) {
     },
     warnings: [],
     ...extra,
+  }
+}
+
+// Tool arguments arrive as JSON text; a malformed payload must not take the
+// harness down, so an unparseable call is exercised with empty arguments.
+function argsOf(call) {
+  if (!call?.arguments) return {}
+  try {
+    return JSON.parse(call.arguments)
+  } catch {
+    return {}
   }
 }
 
