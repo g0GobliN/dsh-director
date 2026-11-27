@@ -1,0 +1,103 @@
+# Director troubleshooting
+
+## The Settings page has no Director entry
+
+The host half and the client half load at different times. `plugin_manager` links the bundle and the host plugin starts immediately, but client plugins are composed when the desktop page boots. Reload the page (or restart the desktop app) and open Settings again.
+
+If the entry is still missing:
+
+1. `plugin_manager({ action: 'list_plugins' })` and confirm `dsh-director` is present and enabled.
+2. Check `$DSH_HOME/profiles/<profile>/package.json` lists `dsh-director` (as a `link:` dependency or under `dsh.workspaces`) and that `node_modules/dsh-director` resolves to your checkout.
+3. Look for a client-side error in the page console. A syntax error in `client.js` stops the whole module factory; `node --check client.js` catches it.
+4. Reinstall: `plugin_manager({ action: 'remove_bundle', target: 'dsh-director' })` then install again.
+
+## The host API answers 401
+
+`http://127.0.0.1:3080/` requires the authenticated URL printed by `dsh web`. Director's route inherits the same session: `curl` from a plain shell gets `dsh web authentication required` until you use the authenticated URL or the authenticated cookie. This is the harness, not the plugin. The page's own `fetch('/director/api/state')` is same-origin and already authenticated.
+
+## `director_spawn` says "worker-limit-reached"
+
+The pool is full: `activeWorkers >= maxWorkers`. That is the intended behaviour, and the task is saved as `QUEUED`. Options:
+
+- Wait for a `subagent/end`; the automatic pump starts the next queued task.
+- Raise the limit (`director_config` with `{ action: 'set', patch: { maxWorkers: 4 } }`), then call `director_pump`.
+- Reorder priorities with `director_task` so the next free slot starts the task that matters.
+
+Never raise the limit merely to "unblock" a bad task; the queue is doing its job.
+
+## A tool was refused with `DIRECTOR_WORKER_POOL`
+
+A raw spawn tool (`subagent`, `subagent_fork`, `workflow`, `summon_expert`, `summon_experts`, `spawn_teammate`, agent-team tools) was called. Use `director_spawn`; the guard exists so the global limit and the report loop cannot be bypassed. If you genuinely want the raw tools back for a profile, pin `enforceGlobalSpawn: false` in that profile's bundle layer — but then the worker limit no longer applies.
+
+## A command was refused with `DIRECTOR_MERGE_POLICY`
+
+`gh pr merge` was attempted while `mergePolicy` is `manual` or `never`. Confirm the gates (CI, `pr-check`, QA, no conflicts), report to the owner, and let the owner merge — or deliberately set `mergePolicy: "auto"` when the company is trusted to merge on green.
+
+## A command was refused with `DIRECTOR_PROTECTED_BRANCH`
+
+`git push` targeted `main`/`master`. Create a branch and open a pull request. `allowDirectPush: true` exists for an explicitly authorised emergency and should be turned back off afterwards.
+
+## Work never starts after a restart
+
+On load, Director resets tasks that were `RUNNING` or `ASSIGNED` without a live worker to `QUEUED` with blocker `recovered-interrupted-run`. Those tasks start again when a session CEO exists and a slot is free:
+
+- The pump needs a parent agent. A session that never fired `agent/created` (for example a process that started before the plugin loaded) has no CEO on record; the next `director_spawn` from that session registers it.
+- Call `director_pump` once after a restart to drain the queue.
+
+A task whose worker crashed mid-run stays `QUEUED` after recovery; its previous `attempts` count is preserved, so repeated crashes are visible on the board.
+
+## Kanban cards are missing or duplicated
+
+- Duplicates mean the bridge could not read back the card id: `kanbanCardId` would stay empty and the next sync would add another card. Check the `kanban/synced` event for `"cardId": null`. The id is parsed from the installed kanban tool's text answer; if that release changed its formatting, fix `cardIdOf` in `lib/kanban.js`.
+- Missing cards with `kanban/failed` events mean the board rejected the call — usually a missing permission in the kanban plugin or a board that does not accept the configured column. Read the event's `error` field, fix it, then run `director_kanban { action: 'sync' }`.
+- Director never writes the kanban plugin's own board file. If the board is corrupt, repair it in the kanban plugin; Director will pick it up on the next sync.
+- `no live agent has opened a Director turn yet` from the Kanban tab means the process has not seen a session turn since start; open a session, then retry.
+
+## A self-improvement was not applied
+
+Proposals that change a specialist or company settings wait for a decision by design. Apply or reject them in Settings → Director → Improve, or with `director_improve { action: 'apply', id }`. Lessons apply automatically only while `selfImprove.autoApplyLessons` is true and `selfImprove.enabled` is true. `too many open improvements` means `maxOpen` was reached: apply or reject some first.
+
+`cannot change: …; those need the owner` is the policy boundary working — guards, merge policy, approvals, free-only mode and the worker ceiling above `maxWorkerCeiling` are owner decisions.
+
+## Stale workers
+
+`director_status` returns `staleWorkers`: reservations whose heartbeat is older than `staleAfterMs` (default five minutes). They are reported, not automatically freed, because killing an agent that is merely slow is worse than waiting. If the child session is genuinely gone, release the slot by finishing or cancelling the task; the next spawn will take the freed slot.
+
+## Reports are missing from a task
+
+`subagent/end` writes the child's final message into the task and moves it to `REVIEW_REQUIRED`. If the task still shows `RUNNING`, the end event never arrived for that child id — usually because the run was interrupted before publication. The recovery pass will queue the task again; do not treat the absence of a report as success.
+
+## A new default specialist does not appear
+
+The roster is seeded only when the agents directory is empty. An existing company keeps its own roster, so a later change to the built-in templates does not silently overwrite it. Create the missing specialist with `director_agents` `action: 'create'` (name, role, soul) and it becomes available to the CEO immediately.
+
+## Memory looks empty or wrong-scoped
+
+- Session memory is seeded at `agent/created`: `memory/sessions/<sessionId>.md`.
+- Project memory is `memory/projects/<projectId>.md`; the default project id is `default`.
+- Agent memory is `memory/agents/<agentId>.md`.
+- `director_memory` with `action: 'list'` shows every entry and its path.
+
+If two sessions seem to share context, check `sessionIsolation` and confirm the session ids differ; a shared project id is intentional sharing.
+
+## An edit to an agent lost its previous text
+
+Every update snapshots the previous object under `$DSH_HOME/director/agents/history/`. Find the newest snapshot for that id, read the field you need, and write it back with `director_agents` `action: 'update'`. The same applies to memory writes (`history/` under the memory directory).
+
+## Reset or remove
+
+- Reset the company: stop the harness, move `$DSH_HOME/director` aside, restart. A fresh default company (limit 2, seeded roster) is created.
+- Remove the plugin: `plugin_manager({ action: 'remove_bundle', target: 'dsh-director' })`. The state directory is not deleted, so a later reinstall resumes the same company.
+- An installed bundle that fails to load can be disabled with `plugin_manager({ action: 'set_plugin', target: 'dsh-director', enabled: false })`.
+
+## Tests
+
+```
+cd /path/to/dsh-director
+node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js
+node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js
+```
+
+Pass the files explicitly; `node --test test/` fails on Node 24 with `Cannot find module .../test`.
+
+The tests never touch `$DSH_HOME/director`: each harness test builds its own temporary home and removes it afterwards.
