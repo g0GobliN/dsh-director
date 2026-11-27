@@ -200,7 +200,7 @@ test('the CEO prompt section only renders for the session root', () => {
 })
 
 test('a worker inherits the session route unless the owner names a model', async () => {
-  const { state } = harness()
+  const { state } = harness({ freeOnly: false })
   const spawn = toolOf(state, 'director_spawn')
   const root = sessionAgent('session-route')
   await spawn.execute({ agent: 'coder', task: 'Implement the endpoint.' }, { agent: root, signal: new AbortController().signal })

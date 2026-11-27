@@ -249,12 +249,22 @@ window.__ModuleLoader__.load({
         }))
       }, [incoming])
       const save = async () => {
-        await api('config', { patch: {
+        const patch = {
           ...draft,
           maxWorkers: Number(draft.maxWorkers),
           allowedProviders: String(draft.allowedProviders).split(',').map(item => item.trim()).filter(Boolean),
-          workerModel: { provider: draft.workerProvider, model: draft.workerModelId },
-        } })
+        }
+        // The two pinned-route fields are UI state, not config keys. A pinned
+        // route is only written when the policy pins one, so saving an unrelated
+        // setting cannot clear a route configured elsewhere.
+        const pinnedProvider = String(draft.workerProvider ?? '').trim()
+        const pinnedModel = String(draft.workerModelId ?? '').trim()
+        delete patch.workerProvider
+        delete patch.workerModelId
+        if (draft.workerModelPolicy === 'explicit' || pinnedProvider || pinnedModel) {
+          patch.workerModel = { provider: pinnedProvider, model: pinnedModel }
+        }
+        await api('config', { patch })
         setSaved(true)
         setDirty(false)
         await reload()
@@ -275,12 +285,12 @@ window.__ModuleLoader__.load({
         h(Section, { title: 'Worker model' },
           h('div', { style: { display: 'grid', gap: 8 } },
             h('div', null, h('label', { style: label }, 'Who decides'), h('select', { style: { ...input, width: 420 }, value: draft.workerModelPolicy, onChange: event => edit({ workerModelPolicy: event.target.value }) },
-              h('option', { value: 'ask' }, 'Ask the owner once per session, then remember the answer'),
+              h('option', { value: 'ask' }, 'Ask the owner once per session; inheritance until an answer names a model'),
               h('option', { value: 'inherit' }, 'Always inherit the session route (provider, model, effort)'),
               h('option', { value: 'explicit' }, 'Always use the pinned model below'))),
             h('div', null, h('label', { style: label }, 'Pinned provider'), h('input', { style: { ...input, width: 280 }, value: draft.workerProvider, placeholder: 'e.g. deepseek', onChange: event => edit({ workerProvider: event.target.value }) })),
             h('div', null, h('label', { style: label }, 'Pinned model'), h('input', { style: { ...input, width: 320 }, value: draft.workerModelId, placeholder: 'e.g. deepseek-v4.1-flash', onChange: event => edit({ workerModelId: event.target.value }) })),
-            h('div', { style: { fontSize: 12, color: C.muted } }, 'With "ask" (the default), a worker inherits this session route unless the owner names another model; "up to you" means inheritance. A model named per spawn overrides all three modes.'))),
+            h('div', { style: { fontSize: 12, color: C.muted } }, 'With "ask" (the default) the CEO asks the owner once per session; until the answer names a model, workers inherit this session route, and "up to you" means inheritance. "inherit" never asks and always inherits; "explicit" always uses the pinned route above, and falls back to inheritance while both fields are empty. A model named per spawn overrides all three modes.'))),
         h(Section, { title: 'Policy' },
           h('div', { style: { display: 'grid', gap: 8 } },
             h('div', null, h('label', { style: label }, 'Merge policy'), h('select', { style: { ...input, width: 280 }, value: draft.mergePolicy, onChange: event => edit({ mergePolicy: event.target.value }) },

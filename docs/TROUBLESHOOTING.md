@@ -37,6 +37,8 @@ A raw spawn tool (`subagent`, `subagent_fork`, `workflow`, `summon_expert`, `sum
 
 Only the session root may merge. A worker — a specialist session spawned by the CEO — is refused, even under `mergePolicy: "auto"`. The CEO is the session the owner talks to; it runs the merge itself after the gates pass. Do not grant a worker a merge path: a merge is where the company's work becomes the repository's history, so the authority stays with the session the owner can hold responsible.
 
+The guard fails closed: when the host cannot prove which session is the root (the subagent service is unavailable), the merge is refused with this code rather than allowed.
+
 ## A command was refused with `DIRECTOR_PROTECTED_BRANCH`
 
 `git push` targeted `main`/`master`. Create a branch and open a pull request. `allowDirectPush: true` exists for an explicitly authorised emergency and should be turned back off afterwards.

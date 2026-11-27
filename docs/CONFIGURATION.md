@@ -15,10 +15,10 @@ All values live in `$DSH_HOME/director/company.json` and are changed either thro
 | `queuePolicy` | `"priority-fifo"` | Queue order: priority first, then creation time. |
 | `taskTimeoutMs` | `1800000` | Worker timeout budget used by the CEO when it decides a task is stuck. |
 | `staleAfterMs` | `300000` | A worker whose heartbeat is older than this is reported as stale. |
-| `mergePolicy` | `"manual"` | `manual` and `never` deny `gh pr merge` via the shell guard; `auto` allows it. |
+| `mergePolicy` | `"manual"` | `auto` lets the session CEO merge on green; `manual` also lets the CEO merge, but only after the owner confirms; `never` denies every merge. A worker session is refused in all three. |
 | `allowDirectPush` | `false` | When false, `git push … main`/`master` is denied. Enable only for an authorised emergency. |
-| `freeOnly` | `false` | When true, `director_spawn` rejects an explicit agent model whose provider is not in `allowedProviders`. It never affects the inherited session route. |
-| `workerModelPolicy` | `"ask"` | How the CEO picks a worker's route: `ask` (ask the owner once per session), `inherit` (always the session route), `explicit` (always `workerModel`). |
+| `freeOnly` | `true` | When true, `director_spawn` rejects an *explicit* model whose provider is not in `allowedProviders`. It never affects an inherited session route, which is the default. |
+| `workerModelPolicy` | `"ask"` | How the CEO picks a worker's route: `ask` (the CEO asks once per session; inheritance until an answer names a model), `inherit` (always the session route), `explicit` (always `workerModel`, falling back to inheritance while it is empty). The tool does not prompt on its own — the asking is part of the CEO prompt. |
 | `workerModel` | `{ "provider": "", "model": "" }` | Route used when the policy is `explicit` or the owner names one model. Empty strings mean "inherit". |
 | `allowedProviders` | `[]` | Provider allow-list for free-only mode. Empty means "no provider explicitly allowed" for pinned models; the session route is still usable when the agent has no model. |
 | `sessionIsolation` | `true` | Keeps session memory and task lists scoped to their session. |

@@ -267,7 +267,10 @@ export function apply(ctx, config = {}) {
     if (policy === 'inherit') return null
     if (policy === 'explicit') {
       const pinned = company.config.workerModel ?? {}
+      // An explicit policy with nothing pinned is inheritance, not a silent
+      // fall-through to the specialist's own model.
       if (pinned.provider || pinned.model) return { ...pinned, reasoningEffort: '' }
+      return null
     }
     const own = agent?.model ?? {}
     if (own.provider || own.model) return { ...own }
@@ -716,11 +719,15 @@ export function apply(ctx, config = {}) {
 
   function isSessionRoot(agent) {
     if (!agent) return false
+    if (!subagents?.rootOf) return 'unavailable'
     try {
-      if (!subagents?.rootOf) return false
-      return subagents.rootOf(agent) === agent
-    } catch {
+      const root = subagents.rootOf(agent)
+      if (root === agent) return true
+      // A provider may hand back an equivalent object rather than the same one.
+      if (root?.id && agent?.id) return root.id === agent.id
       return false
+    } catch {
+      return 'unavailable'
     }
   }
 
@@ -729,7 +736,14 @@ export function apply(ctx, config = {}) {
     const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
     if (!command) return undefined
     if (/\bgh\s+pr\s+merge\b/.test(command)) {
-      if (!isSessionRoot(exec.agent)) {
+      const root = isSessionRoot(exec.agent)
+      if (root === 'unavailable') {
+        return {
+          reason: 'Director cannot prove which session is the CEO here (the subagent service is unavailable), so it refuses the merge.',
+          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
+        }
+      }
+      if (!root) {
         return {
           reason: 'Only the session CEO may merge a pull request. Finish the work, report to the CEO and let it run the merge gate.',
           info: { code: 'DIRECTOR_MERGE_AUTHORITY' },

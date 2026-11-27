@@ -150,7 +150,7 @@ plugin from loading.
   approvals, or raise the worker limit beyond `selfImprove.maxWorkerCeiling`.
 - A push to a default branch is denied unless `allowDirectPush` is set.
 - A merge command is refused for every worker session: only the session CEO
-  may merge, and only when `mergePolicy` is `auto`.
+  may merge, and only when `mergePolicy` is `auto` (and never under `never`).
 - Workers inherit the session's provider, model and reasoning effort unless the
   owner names a model for that worker. Nothing is silently downgraded to a free
   route.
