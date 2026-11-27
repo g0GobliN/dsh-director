@@ -39,11 +39,20 @@ function harness(options = {}) {
         return () => {}
       },
       async execute({ calls }) {
-        state.executed.push(...calls.map(call => ({ name: call.name, args: JSON.parse(call.arguments) })))
+        const parsed = calls.map(call => {
+          let args = {}
+          try {
+            args = JSON.parse(call.arguments)
+          } catch {
+            args = {}
+          }
+          return { call, args }
+        })
+        state.executed.push(...parsed.map(item => ({ name: item.call.name, args: item.args })))
         return {
-          results: calls.map(call => ({
+          results: parsed.map(({ call, args }) => ({
             callId: call.id,
-            result: { isError: false, value: respond(call.name, JSON.parse(call.arguments), state.kanban), content: [] },
+            result: { isError: false, value: respond(call.name, args, state.kanban), content: [] },
           })),
         }
       },
