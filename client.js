@@ -38,7 +38,14 @@ window.__ModuleLoader__.load({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       })
-      const value = await response.json()
+      const text = await response.text()
+      let value
+      try {
+        value = text.length === 0 ? {} : JSON.parse(text)
+      } catch {
+        throw new Error(`Director API returned ${response.status} ${response.statusText}: ${text.slice(0, 200)}`)
+      }
+      if (!response.ok) throw new Error(value.error ?? `Director API returned ${response.status} ${response.statusText}`)
       if (!value.ok && value.error) throw new Error(value.error)
       return value
     }
@@ -204,6 +211,7 @@ window.__ModuleLoader__.load({
     }
 
     function Settings({ state, reload }) {
+      const [dirty, setDirty] = useState(false)
       const [draft, setDraft] = useState({
         maxWorkers: state.config.maxWorkers,
         mergePolicy: state.config.mergePolicy,
@@ -213,6 +221,26 @@ window.__ModuleLoader__.load({
         queuePolicy: state.config.queuePolicy,
       })
       const [saved, setSaved] = useState(false)
+      const incoming = JSON.stringify([
+        state.config.maxWorkers, state.config.mergePolicy, state.config.enforceGlobalSpawn,
+        state.config.freeOnly, state.config.allowedProviders, state.config.queuePolicy,
+      ])
+      const edit = patch => {
+        setDirty(true)
+        setDraft(current => ({ ...current, ...patch }))
+      }
+      useEffect(() => {
+        if (dirty) return
+        setDraft(current => ({
+          ...current,
+          maxWorkers: state.config.maxWorkers,
+          mergePolicy: state.config.mergePolicy,
+          enforceGlobalSpawn: state.config.enforceGlobalSpawn,
+          freeOnly: state.config.freeOnly,
+          allowedProviders: (state.config.allowedProviders ?? []).join(', '),
+          queuePolicy: state.config.queuePolicy,
+        }))
+      }, [incoming])
       const save = async () => {
         await api('config', { patch: {
           ...draft,
@@ -220,6 +248,7 @@ window.__ModuleLoader__.load({
           allowedProviders: String(draft.allowedProviders).split(',').map(item => item.trim()).filter(Boolean),
         } })
         setSaved(true)
+        setDirty(false)
         await reload()
         setTimeout(() => setSaved(false), 2000)
       }
@@ -227,29 +256,29 @@ window.__ModuleLoader__.load({
         h(Section, { title: 'Worker pool' },
           h('div', { style: { display: 'grid', gridTemplateColumns: '160px 1fr', gap: 8, alignItems: 'center' } },
             h('label', { style: label }, 'Maximum active workers'),
-            h('input', { style: { ...input, width: 100 }, type: 'number', min: 1, max: 64, value: draft.maxWorkers, onChange: event => setDraft({ ...draft, maxWorkers: event.target.value }) }),
+            h('input', { style: { ...input, width: 100 }, type: 'number', min: 1, max: 64, value: draft.maxWorkers, onChange: event => edit({ maxWorkers: event.target.value }) }),
             h('label', { style: label }, 'Control'),
             h('div', { style: { display: 'flex', gap: 6 } },
               [-1, 1, 5].map(delta => h('button', {
                 key: delta, style: ghost,
-                onClick: () => setDraft({ ...draft, maxWorkers: Math.max(1, Math.min(64, Number(draft.maxWorkers) + delta)) }),
+                onClick: () => edit({ maxWorkers: Math.max(1, Math.min(64, Number(draft.maxWorkers) + delta)) }),
               }, delta > 0 ? `+${delta}` : String(delta))))),
           h('div', { style: { fontSize: 12, color: C.muted, marginTop: 8 } }, 'Lowering the limit does not kill running workers: they finish and no new worker starts until the active count is below the limit. Raising it takes effect immediately; use director_pump or the CEO turn to start queued work.')),
         h(Section, { title: 'Policy' },
           h('div', { style: { display: 'grid', gap: 8 } },
-            h('div', null, h('label', { style: label }, 'Merge policy'), h('select', { style: { ...input, width: 280 }, value: draft.mergePolicy, onChange: event => setDraft({ ...draft, mergePolicy: event.target.value }) },
+            h('div', null, h('label', { style: label }, 'Merge policy'), h('select', { style: { ...input, width: 280 }, value: draft.mergePolicy, onChange: event => edit({ mergePolicy: event.target.value }) },
               h('option', { value: 'manual' }, 'Manual approval required'),
               h('option', { value: 'auto' }, 'Automatic after all gates pass'),
               h('option', { value: 'never' }, 'Never merge automatically'))),
-            h('div', null, h('label', { style: label }, 'Queue policy'), h('input', { style: { ...input, width: 280 }, value: draft.queuePolicy, onChange: event => setDraft({ ...draft, queuePolicy: event.target.value }) })),
+            h('div', null, h('label', { style: label }, 'Queue policy'), h('input', { style: { ...input, width: 280 }, value: draft.queuePolicy, onChange: event => edit({ queuePolicy: event.target.value }) })),
             h('label', { style: { ...label, display: 'flex', gap: 8, alignItems: 'center', marginTop: 4 } },
-              h('input', { type: 'checkbox', checked: draft.enforceGlobalSpawn, onChange: event => setDraft({ ...draft, enforceGlobalSpawn: event.target.checked }) }),
+              h('input', { type: 'checkbox', checked: draft.enforceGlobalSpawn, onChange: event => edit({ enforceGlobalSpawn: event.target.checked }) }),
               'Deny subagent / workflow / AgentTeams spawning so only the Director pool can create workers'),
             h('label', { style: { ...label, display: 'flex', gap: 8, alignItems: 'center' } },
-              h('input', { type: 'checkbox', checked: draft.freeOnly, onChange: event => setDraft({ ...draft, freeOnly: event.target.checked }) }),
+              h('input', { type: 'checkbox', checked: draft.freeOnly, onChange: event => edit({ freeOnly: event.target.checked }) }),
               'Free-only mode: refuse explicit worker models from providers outside the allowed list'),
             h('div', null, h('label', { style: label }, 'Allowed providers (comma separated)'),
-              h('input', { style: input, value: draft.allowedProviders, onChange: event => setDraft({ ...draft, allowedProviders: event.target.value }) })))),
+              h('input', { style: input, value: draft.allowedProviders, onChange: event => edit({ allowedProviders: event.target.value }) })))),
         h('div', { style: { display: 'flex', gap: 10, alignItems: 'center' } },
           h('button', { style: button, onClick: save }, 'Save company settings'),
           saved ? h('span', { style: { color: C.ok, fontSize: 12 } }, 'Saved.') : null,

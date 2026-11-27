@@ -159,7 +159,7 @@ plugin from loading.
 npm test
 ```
 
-The suite runs 51 tests over the engine, the host plugin, the client bundle, the
+The suite runs 52 tests over the engine, the host plugin, the client bundle, the
 kanban projection and the improvement ledger, with no external services: the
 harness context, the kanban tools and the browser module loader are simulated.
 

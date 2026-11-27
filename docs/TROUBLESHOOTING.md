@@ -7,7 +7,7 @@ The host half and the client half load at different times. `plugin_manager` link
 If the entry is still missing:
 
 1. `plugin_manager({ action: 'list_plugins' })` and confirm `dsh-director` is present and enabled.
-2. Check `/home/goblin01/.dsh/profiles/desktop/package.json` contains `"dsh-director": "link:/home/goblin01/github_projects/dsh-director"` and that `node_modules/dsh-director` resolves to the workspace.
+2. Check `$DSH_HOME/profiles/<profile>/package.json` lists `dsh-director` (as a `link:` dependency or under `dsh.workspaces`) and that `node_modules/dsh-director` resolves to your checkout.
 3. Look for a client-side error in the page console. A syntax error in `client.js` stops the whole module factory; `node --check client.js` catches it.
 4. Reinstall: `plugin_manager({ action: 'remove_bundle', target: 'dsh-director' })` then install again.
 

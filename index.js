@@ -76,7 +76,14 @@ async function readBody(req, limit = 1_000_000) {
   }
   if (chunks.length === 0) return {}
   const text = Buffer.concat(chunks).toString('utf8')
-  return text.trim().length === 0 ? {} : JSON.parse(text)
+  if (text.trim().length === 0) return {}
+  try {
+    const value = JSON.parse(text)
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected a JSON object')
+    return value
+  } catch (error) {
+    throw new Error(`request body must be a JSON object: ${String(error?.message ?? error)}`)
+  }
 }
 
 export function apply(ctx, config = {}) {

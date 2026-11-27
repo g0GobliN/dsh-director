@@ -4,6 +4,7 @@
  * HTTP route). These assert wiring, not just the pure company model.
  */
 import assert from 'node:assert/strict'
+import { Readable } from 'node:stream'
 import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -328,10 +329,28 @@ test('the improve tool lists, reviews and refuses a policy change', async () => 
   assert.equal(applied.status, 'applied')
 })
 
+test('the API rejects a body that is not a JSON object', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  const request = async body => {
+    const stream = Readable.from([Buffer.from(body)])
+    stream.method = 'POST'
+    stream.url = '/director/api/config'
+    await route.handler(stream, response)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  await request('[1,2,3]')
+  assert.equal(response.statusCode, 400)
+  assert.match(JSON.parse(response.body).error, /JSON object/)
+  await request('{')
+  assert.equal(response.statusCode, 400)
+})
+
 test('the state route carries kanban and improvement sections', async () => {
   const { state } = harness()
   const route = state.routes[0]
-  const response = { status: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   await route.handler({ method: 'GET', url: '/director/api/state' }, response)
   const payload = JSON.parse(response.body)
   assert.equal(payload.kanban.enabled, true)
