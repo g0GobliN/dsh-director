@@ -28,6 +28,9 @@ function harness(options = {}) {
     guards: [],
     executed: [],
     children: 0,
+    // The installed kanban answers structured envelopes; the fake speaks that
+    // contract so the bridge's real parsing path is exercised here too.
+    kanban: { columns: [], cards: [] },
   }
   const ctx = {
     tools: {
@@ -40,7 +43,7 @@ function harness(options = {}) {
         return {
           results: calls.map(call => ({
             callId: call.id,
-            result: { isError: false, value: respond(JSON.parse(call.arguments)), content: [] },
+            result: { isError: false, value: respond(call.name, JSON.parse(call.arguments), state.kanban), content: [] },
           })),
         }
       },
@@ -89,9 +92,35 @@ function harness(options = {}) {
 
 const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
 
-function respond(args) {
-  if (args && Array.isArray(args.title) === false && args.title && args.columnId && args.note !== undefined) return { id: 'card-1' }
-  if (args && args.title && args.columnId === undefined) return { id: 'col-1', title: args.title }
+function boardEnvelope(kanban, extra = {}) {
+  return {
+    board: {
+      columns: kanban.columns.map(column => ({ ...column })),
+      cards: kanban.cards.map(card => ({ ...card })),
+    },
+    warnings: [],
+    ...extra,
+  }
+}
+
+function respond(name, args, kanban) {
+  if (name === 'kanban_get') return boardEnvelope(kanban, { message: 'Board loaded' })
+  if (name === 'kanban_add_column') {
+    const column = { id: `col-${kanban.columns.length + 1}`, title: args.title }
+    kanban.columns.push(column)
+    return boardEnvelope(kanban, { message: `List added: "${args.title}"` })
+  }
+  if (name === 'kanban_add_card') {
+    const card = { id: `card-${kanban.cards.length + 1}`, title: args.title, columnId: args.columnId }
+    kanban.cards.push(card)
+    return boardEnvelope(kanban, { cardId: card.id, message: 'Card added' })
+  }
+  if (name === 'kanban_move_card') {
+    const card = kanban.cards.find(item => item.id === args.id)
+    if (card) card.columnId = args.columnId
+    return boardEnvelope(kanban, { message: 'Card moved' })
+  }
+  if (name === 'kanban_add_comment') return boardEnvelope(kanban, { message: 'Comment added' })
   return { id: 'card-1' }
 }
 

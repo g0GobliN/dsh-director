@@ -43,7 +43,7 @@ test('report comments quote the report and never exceed the note limit', () => {
   assert.ok(comment.length <= 2000)
 })
 
-function fakeBoard({ columns = [], failOn, refuseOn } = {}) {
+function fakeBoard({ columns = [], failOn, refuseOn, hideCardId } = {}) {
   const calls = []
   const state = { columns: columns.map(column => ({ ...column })), cards: new Map(), nextId: 1 }
   // The installed host answers `{ board: { columns, cards }, message, warnings }`
@@ -65,7 +65,10 @@ function fakeBoard({ columns = [], failOn, refuseOn } = {}) {
     if (name === 'kanban_add_card') {
       const card = { id: `card-${state.nextId++}`, title: args.title, columnId: args.columnId }
       state.cards.set(card.id, card)
-      return envelope({ cardId: card.id, message: `Card added to "${state.columns.find(column => column.id === args.columnId)?.title ?? ''}"` })
+      return envelope({
+        ...(hideCardId ? {} : { cardId: card.id }),
+        message: `Card added to "${state.columns.find(column => column.id === args.columnId)?.title ?? ''}"`,
+      })
     }
     if (name === 'kanban_move_card') {
       const card = state.cards.get(args.id)
@@ -163,8 +166,18 @@ test('the installed host envelope is read: { board: { columns, cards } }', () =>
   // addColumn answers the new board, never the new column id.
   const added = { board: { columns: [{ id: 'c8', title: 'Cancelled' }], cards: [] }, message: 'List added: "Cancelled"' }
   assert.equal(columnIdOf(added, 'Cancelled'), 'c8')
-  assert.equal(cardIdOf({ cardId: 'k9', board: { columns: [], cards: [] } }, 'anything'), 'k9')
-  assert.equal(cardIdOf({ board: { columns: [], cards: [{ id: 'k9', title: 'Do work' }] } }, 'do work'), 'k9')
+  assert.equal(cardIdOf({ cardId: 'k9', board: { columns: [], cards: [] } }), 'k9')
+  assert.equal(cardIdOf({ message: 'Card added to "Todo"\n- [k7] Do work' }), 'k7')
+})
+
+test('a card the answer does not quote is resolved only when exactly one is new', async () => {
+  const { call, state } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true })
+  const bridge = createKanbanBridge({ call })
+  // Same subject twice: the second must not bind to the first card.
+  const first = await bridge.syncTask({ id: 't1', subject: 'Alpha', status: 'QUEUED' })
+  const second = await bridge.syncTask({ id: 't2', subject: 'Alpha', status: 'QUEUED' })
+  assert.equal(state.cards.get(first.cardId)?.title, 'Alpha')
+  assert.notEqual(second.cardId, first.cardId)
 })
 
 test('a host refusal surfaces as an error instead of an empty board', async () => {
