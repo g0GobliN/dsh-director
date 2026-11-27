@@ -43,7 +43,7 @@ test('report comments quote the report and never exceed the note limit', () => {
   assert.ok(comment.length <= 2000)
 })
 
-function fakeBoard({ columns = [], failOn, refuseOn, hideCardId } = {}) {
+function fakeBoard({ columns = [], failOn, refuseOn, hideCardId, dropCard } = {}) {
   const calls = []
   const state = { columns: columns.map(column => ({ ...column })), cards: new Map(), nextId: 1 }
   // The installed host answers `{ board: { columns, cards }, message, warnings }`
@@ -64,7 +64,7 @@ function fakeBoard({ columns = [], failOn, refuseOn, hideCardId } = {}) {
     }
     if (name === 'kanban_add_card') {
       const card = { id: `card-${state.nextId++}`, title: args.title, columnId: args.columnId }
-      state.cards.set(card.id, card)
+      if (!dropCard) state.cards.set(card.id, card)
       return envelope({
         ...(hideCardId ? {} : { cardId: card.id }),
         message: `Card added to "${state.columns.find(column => column.id === args.columnId)?.title ?? ''}"`,
@@ -170,12 +170,21 @@ test('the installed host envelope is read: { board: { columns, cards } }', () =>
   assert.equal(cardIdOf({ message: 'Card added to "Todo"\n- [k7] Do work' }), 'k7')
 })
 
-test('a card answer without an id fails loudly instead of guessing at a title', async () => {
+test('a silent card answer is resolved from the board diff, never from a title', async () => {
   const { call, state } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true })
+  const bridge = createKanbanBridge({ call })
+  // Same subject twice: the second card must not bind to the first.
+  const first = await bridge.syncTask({ id: 't1', subject: 'Alpha', status: 'QUEUED' })
+  const second = await bridge.syncTask({ id: 't2', subject: 'Alpha', status: 'QUEUED' })
+  assert.equal(state.cards.get(first.cardId)?.title, 'Alpha')
+  assert.notEqual(second.cardId, first.cardId)
+})
+
+test('a silent card answer with no card on the board fails instead of guessing', async () => {
+  const { call } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true, dropCard: true })
   const bridge = createKanbanBridge({ call })
   await assert.rejects(
     () => bridge.syncTask({ id: 't1', subject: 'Alpha', status: 'QUEUED' }),
-    /answered no card id/,
+    /does not show the new card/,
   )
-  assert.equal(state.cards.size, 1, 'the card the host did create is left on the board')
 })
