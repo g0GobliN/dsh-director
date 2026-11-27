@@ -1,0 +1,141 @@
+/**
+ * Kanban projection tests: pure mapping plus the bridge over a fake kanban
+ * tool surface. The real board belongs to another plugin, so these tests fix
+ * the contract Director depends on: get -> columns -> add/move/comment.
+ */
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment } from '../lib/kanban.js'
+
+test('statuses map onto the five workflow columns', () => {
+  assert.equal(columnTitleFor('PENDING'), 'Todo')
+  assert.equal(columnTitleFor('QUEUED'), 'Todo')
+  assert.equal(columnTitleFor('BLOCKED'), 'Todo')
+  assert.equal(columnTitleFor('RUNNING'), 'In Progress')
+  assert.equal(columnTitleFor('ASSIGNED'), 'In Progress')
+  assert.equal(columnTitleFor('REVIEW_REQUIRED'), 'Review')
+  assert.equal(columnTitleFor('COMPLETED'), 'Done')
+  assert.equal(columnTitleFor('CANCELLED'), 'Cancelled')
+  assert.equal(columnTitleFor('nonsense'), 'Todo')
+  assert.equal(COLUMNS.length, 5)
+})
+
+test('the card body carries what a human needs to act', () => {
+  const note = cardNote({
+    id: 'task-1',
+    description: 'Implement the thing.',
+    acceptance: ['tests pass', 'no new warnings'],
+    files: ['src/a.js'],
+    assignee: 'coder',
+    dependencies: ['task-0'],
+    blocker: 'waiting on review',
+  })
+  assert.match(note, /task-1/)
+  assert.match(note, /tests pass/)
+  assert.match(note, /src\/a\.js/)
+  assert.match(note, /waiting on review/)
+  assert.ok(note.length <= 2000)
+})
+
+test('report comments quote the report and never exceed the note limit', () => {
+  const comment = reportComment({ status: 'REVIEW_REQUIRED', report: 'x'.repeat(4000) })
+  assert.match(comment, /REVIEW_REQUIRED/)
+  assert.ok(comment.length <= 2000)
+})
+
+function fakeBoard({ columns = [], failOn } = {}) {
+  const calls = []
+  const state = { columns: columns.map(column => ({ ...column })), cards: new Map(), nextId: 1 }
+  const call = async (name, args) => {
+    calls.push([name, args])
+    if (failOn === name) throw new Error(`boom:${name}`)
+    if (name === 'kanban_get') return { columns: state.columns.map(column => ({ ...column, cards: [...state.cards.values()].filter(card => card.columnId === column.id) })) }
+    if (name === 'kanban_add_column') {
+      const column = { id: `col-${state.nextId++}`, title: args.title }
+      state.columns.push(column)
+      return column
+    }
+    if (name === 'kanban_add_card') {
+      const card = { id: `card-${state.nextId++}`, title: args.title, columnId: args.columnId }
+      state.cards.set(card.id, card)
+      return card
+    }
+    if (name === 'kanban_move_card') {
+      const card = state.cards.get(args.id)
+      if (card) card.columnId = args.columnId
+      return { ok: true }
+    }
+    if (name === 'kanban_add_comment') return { ok: true }
+    throw new Error(`unexpected tool ${name}`)
+  }
+  return { call, calls, state }
+}
+
+test('the bridge creates missing columns, adds a card and reuses it', async () => {
+  const { call, calls, state } = fakeBoard()
+  const bridge = createKanbanBridge({ call })
+  const first = await bridge.syncTask({ id: 't1', subject: 'Do work', status: 'QUEUED', priority: 'high' })
+  assert.equal(first.column, 'Todo')
+  assert.ok(first.cardId)
+  const added = calls.filter(([name]) => name === 'kanban_add_column').map(([, args]) => args.title)
+  assert.deepEqual(added, ['Todo', 'In Progress', 'Review', 'Done', 'Cancelled'])
+
+  const second = await bridge.syncTask({ id: 't1', subject: 'Do work', status: 'RUNNING', kanbanCardId: first.cardId })
+  assert.equal(second.cardId, first.cardId)
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_card').length, 1, 'one card per task')
+  const moved = calls.filter(([name]) => name === 'kanban_move_card')
+  assert.equal(moved.length, 1)
+  const columnId = state.columns.find(column => column.title === 'In Progress').id
+  assert.equal(moved[0][1].columnId, columnId)
+})
+
+test('review and completion post the report as a comment', async () => {
+  const { call, calls } = fakeBoard()
+  const bridge = createKanbanBridge({ call })
+  const link = await bridge.syncTask({ id: 't2', subject: 'Review me', status: 'REVIEW_REQUIRED', report: 'all tests pass' })
+  const comments = calls.filter(([name]) => name === 'kanban_add_comment')
+  assert.equal(comments.length, 1)
+  assert.match(comments[0][1].content, /all tests pass/)
+  assert.equal(comments[0][1].id, link.cardId)
+})
+
+test('a board failure surfaces instead of being swallowed by the bridge', async () => {
+  const { call } = fakeBoard({ failOn: 'kanban_add_card' })
+  const bridge = createKanbanBridge({ call })
+  await assert.rejects(() => bridge.syncTask({ id: 't3', subject: 'Fail', status: 'QUEUED' }), /boom:kanban_add_card/)
+})
+
+test('an existing board is not duplicated', async () => {
+  const { call, calls } = fakeBoard({
+    columns: ['Todo', 'In Progress', 'Review', 'Done', 'Cancelled'].map((title, index) => ({ id: `existing-${index}`, title })),
+  })
+  const bridge = createKanbanBridge({ call })
+  const link = await bridge.syncTask({ id: 't4', subject: 'Existing board', status: 'RUNNING' })
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_column').length, 0)
+  assert.equal(link.column, 'In Progress')
+})
+
+test('the bridge reads the installed board\'s rendered text format', () => {
+  const boardText = `Board loaded
+Board state:
+Completion column: c4
+· [c1] Todo (1)
+· [c2] In Progress (0)
+· [c3] Review (0)
+· [c4] Done (0) [completed]
+· [c7] Cancelled (0)
+Labels: New Feature / bug / Feedback
+  - [k5] Director contract probe`
+  const columns = parseBoard(boardText)
+  assert.deepEqual(columns.map(column => [column.id, column.title, column.cards]), [
+    ['c1', 'Todo', 1],
+    ['c2', 'In Progress', 0],
+    ['c3', 'Review', 0],
+    ['c4', 'Done', 0],
+    ['c7', 'Cancelled', 0],
+  ])
+  assert.equal(cardIdOf('Card added to "Todo"\nBoard state:\n  - [k5] Director contract probe'), 'k5')
+  assert.equal(cardIdOf({ id: 'json-card' }), 'json-card')
+  assert.equal(columnIdOf('List added: "Cancelled"\nBoard state:\n· [c7] Cancelled (0)'), 'c7')
+  assert.equal(parseBoard({ columns: [{ id: 'x', title: 'Todo' }] }).length, 1)
+})

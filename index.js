@@ -1,0 +1,794 @@
+/**
+ * Director host plugin: CEO session initialization, configurable global worker
+ * pool, specialist delegation, task board, memory scopes, company settings and
+ * the HTTP surface used by the Company Control Center.
+ */
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createCompany } from './lib/core.js'
+import { createImprover } from './lib/improve.js'
+import { createKanbanBridge, parseBoard } from './lib/kanban.js'
+import { ceoSection, workerPrompt } from './lib/prompt.js'
+
+export const name = 'dsh-director'
+export const inject = ['tools', 'systemPrompt', 'webServer']
+
+/** Harness tools that create agents outside the Director pool. */
+const RAW_SPAWN_TOOLS = new Set([
+  'subagent',
+  'subagent_fork',
+  'workflow',
+  'summon_expert',
+  'summon_experts',
+  'spawn_teammate',
+  'agent_teams_create',
+  'agent_teams_add_member',
+  'team_task_create',
+])
+
+const WORKER_NAME = /^[a-z][a-z0-9-]{0,31}$/
+
+function textOf(content) {
+  if (!Array.isArray(content)) return ''
+  return content
+    .map(block => {
+      if (block === null || typeof block !== 'object') return ''
+      if (block.type === 'text' && typeof block.text === 'string') return block.text
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+function sessionIdOf(agent) {
+  for (const candidate of [agent?.session?.id, agent?.sessionId, agent?.id]) {
+    if (typeof candidate === 'string' && candidate.length > 0) return candidate
+  }
+  return 'unknown'
+}
+
+function agentName(value) {
+  const base = String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28)
+  const candidate = base.length === 0 ? 'worker' : /^[a-z]/.test(base) ? base : `w-${base}`
+  return WORKER_NAME.test(candidate) ? candidate : 'worker'
+}
+
+function json(res, status, value) {
+  const body = JSON.stringify(value)
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.end(body)
+}
+
+async function readBody(req, limit = 1_000_000) {
+  let size = 0
+  const chunks = []
+  for await (const chunk of req) {
+    size += chunk.length
+    if (size > limit) throw new Error('request body too large')
+    chunks.push(chunk)
+  }
+  if (chunks.length === 0) return {}
+  const text = Buffer.concat(chunks).toString('utf8')
+  return text.trim().length === 0 ? {} : JSON.parse(text)
+}
+
+export function apply(ctx, config = {}) {
+  const company = createCompany({ home: config.home })
+  // Bundle config may pin defaults (for example `enforceGlobalSpawn: false` in a
+  // restricted profile). Only keys the company already knows are accepted.
+  const overrides = Object.fromEntries(
+    Object.entries(config).filter(([key]) => key !== 'home' && Object.hasOwn(company.config, key)),
+  )
+  if (Object.keys(overrides).length > 0) {
+    try {
+      company.updateConfig(overrides, 'plugin')
+    } catch {
+      // An invalid pinned value must not stop the plugin from loading; the
+      // persisted configuration stays authoritative.
+    }
+  }
+  const ceoBySession = new Map()
+  const ceoAgent = () => company.getAgent('ceo')
+
+  company.logEvent('plugin/loaded', { home: company.home, maxWorkers: company.config.maxWorkers }, 'plugin')
+
+  // ------------------------------------------------------- kanban projection
+
+  let kanbanAgent = null
+  const kanban = createKanbanBridge({
+    options: {
+      boardTitle: company.config.kanban?.boardTitle ?? 'Director',
+      cacheMs: company.config.kanban?.cacheMs ?? 60_000,
+      comments: company.config.kanban?.syncComments !== false,
+    },
+    call: async (tool, args) => {
+      if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
+      const outcome = await ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: `director-kanban-${randomUUID()}`, name: tool, arguments: JSON.stringify(args) }],
+        signal: new AbortController().signal,
+        agent: kanbanAgent,
+      })
+      const first = outcome?.results?.[0]?.result
+      if (first?.isError) throw new Error(textOf(first.content) || `${tool} failed`)
+      if (first?.value !== undefined) return first.value
+      try {
+        return JSON.parse(textOf(first?.content))
+      } catch {
+        return { text: textOf(first?.content) }
+      }
+    },
+  })
+
+  /**
+   * Mirror one task onto the workspace kanban board. A board failure is logged
+   * and never blocks the task itself: the Director board stays authoritative.
+   */
+  async function syncKanban(task, agent, reason) {
+    if (!task || company.config.kanban?.enabled === false) return null
+    if (!agent) return null
+    kanbanAgent = agent
+    try {
+      const link = await kanban.syncTask(task)
+      if (link?.cardId && link.cardId !== task.kanbanCardId) {
+        company.updateTask(task.id, { kanbanCardId: link.cardId }, 'director')
+      }
+      company.logEvent('kanban/synced', { taskId: task.id, cardId: link?.cardId ?? null, column: link?.column ?? null, reason }, 'director')
+      return link
+    } catch (error) {
+      company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
+      return null
+    }
+  }
+
+  // ---------------------------------------------------- self-improvement loop
+
+  const improver = createImprover({ home: company.home, company, config: () => company.config })
+  let lastReviewAt = 0
+
+  /** Review at most once a minute, and always after a failure. */
+  function selfReview(agent, force = false) {
+    if (company.config.selfImprove?.enabled === false) return []
+    const now = Date.now()
+    if (!force && now - lastReviewAt < 60_000) return []
+    lastReviewAt = now
+    kanbanAgent = agent ?? kanbanAgent
+    try {
+      const created = improver.review('ceo')
+      if (created.length) {
+        company.logEvent('improve/reviewed', { created: created.map(item => item.id), actor: 'ceo' }, 'ceo')
+      }
+      return created
+    } catch (error) {
+      company.logEvent('improve/failed', { error: String(error?.message ?? error) }, 'ceo')
+      return []
+    }
+  }
+
+  // ------------------------------------------------------------------ prompts
+
+  ctx.systemPrompt.section({
+    name: 'dsh-director:ceo',
+    order: 118,
+    text: context => {
+      let scope = null
+      try {
+        scope = context?.scope ?? null
+      } catch {
+        scope = null
+      }
+      if (scope === null || scope === undefined) return ''
+      let root = null
+      try {
+        root = ctx.subagents?.rootOf?.(scope) ?? null
+      } catch {
+        root = null
+      }
+      if (root !== scope) return ''
+      return ceoSection(company, sessionIdOf(scope))
+    },
+  })
+
+  // -------------------------------------------------------- session bootstrap
+
+  ctx.on('agent/created', ({ agent }) => {
+    let root = null
+    try {
+      root = ctx.subagents?.rootOf?.(agent) ?? null
+    } catch {
+      root = null
+    }
+    if (root !== agent) return
+    const sessionId = sessionIdOf(agent)
+    ceoBySession.set(sessionId, agent)
+    const file = join(company.dir.sessions, `${sessionId}.json`)
+    if (!existsSync(file)) {
+      mkdirSync(company.dir.sessions, { recursive: true })
+      writeFileSync(file, `${JSON.stringify({ sessionId, agentId: agent.id, startedAt: new Date().toISOString(), cwd: agent.cwd ?? null }, null, 2)}\n`, 'utf8')
+    }
+    if (company.readMemory('session', sessionId).trim().length === 0) {
+      company.writeMemory('session', sessionId, `# Session ${sessionId}\n\n- Started ${new Date().toISOString()}\n- CEO: ${agent.id}\n`, 'system')
+    }
+    company.logEvent('session/created', { sessionId, agentId: agent.id }, 'ceo')
+  })
+
+  // --------------------------------------------------------- worker lifecycle
+
+  ctx.on('subagent/end', info => {
+    const worker = company.workers.active.find(item => item.childId === info.id)
+    if (!worker) return
+    const report = textOf(info.lastAssistantMessage)
+    if (worker.taskId) {
+      const task = company.getTask(worker.taskId)
+      if (task) {
+        company.updateTask(worker.taskId, {
+          status: 'REVIEW_REQUIRED',
+          report: report || null,
+          blocker: info.stopReason === 'completed' ? null : `worker stopped: ${info.stopReason}`,
+        }, 'worker')
+      }
+    }
+    company.release(worker.id, { status: info.stopReason })
+    company.logEvent('worker/report', { workerId: worker.id, taskId: worker.taskId, stopReason: info.stopReason, bytes: report.length }, 'worker')
+    const finished = worker.taskId ? company.getTask(worker.taskId) : null
+    const parent = ceoBySession.get(worker.sessionId) ?? null
+    if (finished) void syncKanban(finished, parent, 'report')
+    selfReview(parent, info.stopReason !== 'completed')
+    queueMicrotask(() => {
+      void autoPump(worker.sessionId)
+    })
+  })
+
+  // ------------------------------------------------------------- spawn helpers
+
+  function resolveModel(agent) {
+    const model = agent?.model ?? {}
+    if (!model.provider && !model.model) return { options: undefined, problem: null }
+    if (company.config.freeOnly && !company.config.allowedProviders.includes(model.provider)) {
+      return {
+        options: undefined,
+        problem: `free-only mode: provider "${model.provider || '(empty)'}" is not in the allowed provider list (${company.config.allowedProviders.join(', ') || 'empty'}). Set it with director_config or clear the agent model.`,
+      }
+    }
+    return {
+      options: {
+        ...(model.provider ? { provider: model.provider } : {}),
+        ...(model.model ? { model: model.model } : {}),
+        ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}),
+      },
+      problem: null,
+    }
+  }
+
+  async function startWorker(parentAgent, task, agent, signal) {
+    const subagents = ctx.subagents
+    // The automatic pump needs a parent agent for later spawns even when the
+    // session-start hook has not run yet (tests, resumed processes).
+    if (!ceoBySession.has(sessionIdOf(parentAgent))) ceoBySession.set(sessionIdOf(parentAgent), parentAgent)
+    if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
+    const model = resolveModel(agent)
+    if (model.problem) throw new Error(model.problem)
+    const reservation = company.acquire({
+      agentId: agent.id,
+      agentName: agent.name,
+      taskId: task.id,
+      sessionId: sessionIdOf(parentAgent),
+      label: task.subject,
+    })
+    if (!reservation.ok) return { queued: true, reason: reservation.reason, slots: reservation.slots, task }
+    company.updateTask(task.id, { status: 'RUNNING', assignee: agent.id, attempts: (task.attempts ?? 0) + 1 }, 'ceo')
+    try {
+      const started = await subagents.startActivation({
+        provider: company.config.subagentProvider || 'spawn',
+        label: task.subject.slice(0, 120),
+        name: agentName(agent.id),
+        prompt: [{ type: 'text', text: workerPrompt(company, agent, task) }],
+        parent: parentAgent,
+        signal,
+        delivery: 'parent',
+        ...(model.options === undefined ? {} : { agentOptions: model.options }),
+      })
+      company.attachChild(reservation.worker.id, started.childId)
+      company.updateTask(task.id, { assignee: `${agent.id}:${started.childId}` }, 'ceo')
+      company.logEvent('worker/spawned', { workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
+      return { queued: false, worker: reservation.worker, childId: started.childId, name: started.name, taskId: task.id }
+    } catch (error) {
+      company.release(reservation.worker.id, { status: 'failed' })
+      company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller')
+      throw error
+    }
+  }
+
+  async function autoPump(sessionId) {
+    if (company.availableSlots() === 0) return
+    const task = company.nextQueued(sessionId ? { sessionId } : {})
+    if (!task) return
+    const agent = company.getAgent(task.assignee?.split(':')[0] ?? '') ?? company.getAgent('coder')
+    const parent = ceoBySession.get(sessionId) ?? null
+    if (!parent || !agent) return
+    try {
+      await startWorker(parent, task, agent, new AbortController().signal)
+    } catch {
+      // The next CEO turn can retry; the task keeps its blocker.
+    }
+  }
+
+  // -------------------------------------------------------------- model tools
+
+  const tool = (definition) => {
+    const dispose = ctx.tools.register(definition)
+    return dispose
+  }
+
+  const disposers = []
+
+  disposers.push(tool({
+    name: 'director_status',
+    description: 'Read the live company state: worker limit, active and available slots, queue, tasks by status, roster, models and recent decisions. Use this before asking the owner anything about progress.',
+    parameters: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'Limit tasks to one session id.' },
+        tasks: { type: 'boolean', description: 'Include the task board (default true).' },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args) {
+      const stats = company.stats()
+      const result = {
+        ...stats,
+        agentsFull: company.listAgents(),
+        tasks: args?.tasks === false ? [] : company.listTasks(args?.sessionId ? { sessionId: args.sessionId } : {}).slice(0, 200),
+        memory: company.listMemory(),
+        staleWorkers: company.staleWorkers(),
+      }
+      return result
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_spawn',
+    description: 'Assign a task to one specialist and start it, respecting the global worker limit. When the pool is full the task is queued and the reply says so; start queued work later with director_pump. This is the only supported way to create a worker.',
+    parameters: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', description: 'Specialist id from director_agents, e.g. coder, qa, architect.' },
+        task: { type: 'string', description: 'The full assignment: objective, context, constraints, files in scope and the expected deliverable.' },
+        subject: { type: 'string', description: 'Short task title for the board.' },
+        priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+        acceptance: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria the report must satisfy.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Files this worker owns. Do not overlap with another running worker.' },
+        projectId: { type: 'string', description: 'Project id for project memory (default: default).' },
+      },
+      required: ['agent', 'task'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      const agent = company.getAgent(args.agent)
+      if (!agent) throw new Error(`unknown agent "${args.agent}"; call director_agents to list the roster`)
+      if (!agent.enabled) throw new Error(`agent "${agent.id}" is disabled`)
+      if (!exec.agent) throw new Error('director_spawn requires a live agent context')
+      const task = company.addTask({
+        subject: args.subject ?? String(args.task).slice(0, 80),
+        description: args.task,
+        assignee: agent.id,
+        priority: args.priority ?? 'normal',
+        acceptance: args.acceptance ?? [],
+        files: args.files ?? [],
+        projectId: args.projectId ?? 'default',
+        sessionId: sessionIdOf(exec.agent),
+        status: 'PENDING',
+      }, 'ceo')
+      const started = await startWorker(exec.agent, task, agent, exec.signal)
+      void syncKanban(company.getTask(task.id), exec.agent, 'spawn')
+      if (started.queued) {
+        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+        return { queued: true, taskId: task.id, reason: started.reason, slots: started.slots, note: `Worker limit is ${company.config.maxWorkers}. Call director_pump when a slot frees, or wait for the automatic pump.` }
+      }
+      return { queued: false, taskId: task.id, workerId: started.worker.id, childId: started.childId, name: started.name, agent: agent.id, slots: company.availableSlots() }
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_pump',
+    description: 'Start the highest-priority queued task if a worker slot is free. Call this after a worker finishes or after raising the worker limit.',
+    parameters: {
+      type: 'object',
+      properties: { sessionId: { type: 'string' }, limit: { type: 'number', description: 'How many queued tasks to try to start (default: fill all free slots).' } },
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      if (!exec.agent) throw new Error('director_pump requires a live agent context')
+      const started = []
+      const budget = Math.max(1, Math.min(8, Number(args?.limit ?? company.availableSlots())))
+      for (let index = 0; index < budget; index += 1) {
+        if (company.availableSlots() === 0) break
+        const task = company.nextQueued(args?.sessionId ? { sessionId: args.sessionId } : {})
+        if (!task) break
+        const agent = company.getAgent(String(task.assignee ?? '').split(':')[0])
+        if (!agent) {
+          company.updateTask(task.id, { status: 'BLOCKED', blocker: 'assigned agent no longer exists' }, 'controller')
+          continue
+        }
+        const result = await startWorker(exec.agent, task, agent, exec.signal)
+        started.push(result.queued ? { taskId: task.id, queued: true } : { taskId: task.id, childId: result.childId })
+      }
+      return { started, slots: company.availableSlots(), queued: company.stats().company.queued }
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_task',
+    description: 'Manage the task board: create, update, list or inspect tasks. Use statuses PENDING/QUEUED/ASSIGNED/RUNNING/BLOCKED/REVIEW_REQUIRED/COMPLETED/FAILED/CANCELLED.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'update', 'list', 'get'] },
+        id: { type: 'string' },
+        subject: { type: 'string' },
+        description: { type: 'string' },
+        assignee: { type: 'string' },
+        priority: { type: 'string', enum: ['high', 'normal', 'low'] },
+        status: { type: 'string' },
+        dependencies: { type: 'array', items: { type: 'string' } },
+        acceptance: { type: 'array', items: { type: 'string' } },
+        files: { type: 'array', items: { type: 'string' } },
+        report: { type: 'string' },
+        blocker: { type: 'string' },
+        sessionId: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      if (args.action === 'list') return { tasks: company.listTasks(args.sessionId ? { sessionId: args.sessionId } : {}).slice(0, 200) }
+      if (args.action === 'get') {
+        const task = company.getTask(args.id)
+        if (!task) throw new Error(`unknown task "${args.id}"`)
+        return task
+      }
+      if (args.action === 'create') {
+        if (!args.subject) throw new Error('create requires a subject')
+        const task = company.addTask(args, 'ceo')
+        void syncKanban(task, exec?.agent, 'create')
+        return task
+      }
+      if (!args.id) throw new Error('update requires a task id')
+      const { action, id, ...patch } = args
+      const updated = company.updateTask(id, patch, 'ceo')
+      if (patch.status) void syncKanban(updated, exec?.agent, 'status')
+      if (patch.status === 'FAILED') selfReview(exec?.agent, true)
+      return updated
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_agents',
+    description: 'Manage the specialist roster: list, get, create, update, clone, delete, enable or disable an agent. Agent souls, instructions, tools, permissions and models are editable here. The CEO is protected.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'create', 'update', 'clone', 'delete', 'enable', 'disable'] },
+        id: { type: 'string' },
+        name: { type: 'string' },
+        role: { type: 'string' },
+        department: { type: 'string' },
+        description: { type: 'string' },
+        identity: { type: 'string' },
+        soul: { type: 'string' },
+        instructions: { type: 'string' },
+        toolsNote: { type: 'string' },
+        tools: { type: 'array', items: { type: 'string' } },
+        permissions: { type: 'object', additionalProperties: true },
+        model: { type: 'object', additionalProperties: true },
+        memory: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args) {
+      const { action, id, ...patch } = args
+      if (action === 'list') return { agents: company.listAgents() }
+      if (action === 'get') {
+        const agent = company.getAgent(id)
+        if (!agent) throw new Error(`unknown agent "${id}"`)
+        return agent
+      }
+      if (action === 'create') {
+        if (!patch.name || !patch.role) throw new Error('create requires name and role')
+        return company.createAgent({ ...patch, id: patch.id ?? agentName(patch.name) }, 'ceo')
+      }
+      if (action === 'clone') return company.cloneAgent(id, { name: patch.name }, 'ceo')
+      if (action === 'delete') return company.deleteAgent(id, 'ceo')
+      if (action === 'enable') return company.setAgentEnabled(id, true, 'ceo')
+      if (action === 'disable') return company.setAgentEnabled(id, false, 'ceo')
+      return company.updateAgent(id, patch, 'ceo')
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_config',
+    description: 'Read or change company settings: worker limit, queue policy, merge policy, free-only mode, subagent provider, timeouts, GitHub and reviewer policy, approvals. Changes persist and apply immediately.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'set'] },
+        patch: { type: 'object', additionalProperties: true },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args) {
+      if (args.action === 'get') return company.config
+      return { config: company.updateConfig(args.patch ?? {}, 'ceo'), slots: company.availableSlots() }
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_memory',
+    description: 'Read or write company, CEO, project, agent or session memory. Scopes: company, ceo, project, agent, session.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['read', 'write', 'append', 'list'] },
+        scope: { type: 'string', enum: ['company', 'ceo', 'project', 'agent', 'session'] },
+        id: { type: 'string', description: 'Project id, agent id or session id for the scoped kinds.' },
+        content: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args) {
+      if (args.action === 'list') return { entries: company.listMemory() }
+      if (!args.scope) throw new Error('scope is required')
+      if (args.action === 'read') return { scope: args.scope, id: args.id ?? null, content: company.readMemory(args.scope, args.id) }
+      if (args.action === 'write') return company.writeMemory(args.scope, args.id, args.content ?? '', 'ceo')
+      return company.appendMemory(args.scope, args.id, args.content ?? '', 'ceo')
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_kanban',
+    description: 'Work with the workspace kanban board: read the board, create the Director columns, or mirror tasks onto it. Every task Director starts is mirrored automatically unless kanban.enabled is false.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['board', 'columns', 'sync'] },
+        taskId: { type: 'string', description: 'Mirror one task; omit to mirror every open task.' },
+        limit: { type: 'number', description: 'Maximum tasks to mirror when taskId is omitted (default 20).' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      kanbanAgent = exec?.agent ?? kanbanAgent
+      if (!kanbanAgent) throw new Error('director_kanban requires a live agent context')
+      if (args.action === 'columns') {
+        const ids = await kanban.ensureColumns(true)
+        return { columns: [...ids].map(([title, id]) => ({ title, id })) }
+      }
+      if (args.action === 'board') {
+        const board = await kanban.board(true)
+        const columns = parseBoard(board).map(column => ({
+          id: column.id,
+          title: column.title,
+          cards: typeof column.cards === 'number' ? column.cards : Array.isArray(column.cards) ? column.cards.length : 0,
+        }))
+        return { boardTitle: company.config.kanban?.boardTitle ?? 'Director', columns }
+      }
+      if (args.taskId) {
+        const task = company.getTask(args.taskId)
+        if (!task) throw new Error(`unknown task "${args.taskId}"`)
+        return { synced: await syncKanban(task, kanbanAgent, 'manual') }
+      }
+      const open = company.listTasks().filter(task => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').slice(0, args.limit ?? 20)
+      const results = []
+      for (const task of open) results.push({ taskId: task.id, link: await syncKanban(task, kanbanAgent, 'manual') })
+      return { synced: results.filter(item => item.link).length, results }
+    },
+  }))
+
+  disposers.push(tool({
+    name: 'director_improve',
+    description: 'Self-improvement ledger: list, propose, apply, reject, revert or review improvements to the company itself. Lessons are applied automatically; anything that changes an agent or company policy stays a proposal unless applied.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'propose', 'apply', 'reject', 'revert', 'review'] },
+        id: { type: 'string' },
+        kind: { type: 'string', enum: ['lesson', 'agent', 'config'] },
+        title: { type: 'string' },
+        rationale: { type: 'string' },
+        patch: { type: 'object', additionalProperties: true },
+        reason: { type: 'string' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+    },
+    async execute(args, exec) {
+      if (args.action === 'list') return { improvements: improver.list() }
+      if (args.action === 'review') return { created: improver.review('ceo') }
+      if (args.action === 'propose') {
+        if (!args.kind || !args.title) throw new Error('propose requires kind and title')
+        return improver.propose({ kind: args.kind, title: args.title, rationale: args.rationale, patch: args.patch ?? {} }, 'ceo')
+      }
+      if (!args.id) throw new Error(`${args.action} requires an id`)
+      if (args.action === 'apply') return improver.apply(args.id, 'ceo')
+      if (args.action === 'reject') return improver.reject(args.id, args.reason ?? '')
+      return improver.revert(args.id, 'ceo')
+    },
+  }))
+
+  // ---------------------------------------------------------------- guardrail
+
+  ctx.tools.guard(exec => {
+    if (!company.config.enforceGlobalSpawn) return undefined
+    if (!RAW_SPAWN_TOOLS.has(exec.name)) return undefined
+    return {
+      reason: `Director enforces a global worker pool of ${company.config.maxWorkers}. "${exec.name}" cannot create agents here; use director_spawn so the limit, queue and reporting stay authoritative.`,
+      info: { code: 'DIRECTOR_WORKER_POOL' },
+    }
+  })
+
+  // Shell-level policy: the company owns the merge gate and the default branch,
+  // so a session cannot talk its way past either one with a command.
+  const SHELL_TOOLS = new Set(['bash', 'shell', 'terminal', 'run_terminal_cmd'])
+  ctx.tools.guard(exec => {
+    if (!SHELL_TOOLS.has(exec.name)) return undefined
+    const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
+    if (!command) return undefined
+    if (/\bgh\s+pr\s+merge\b/.test(command) && company.config.mergePolicy !== 'auto') {
+      return {
+        reason: `Director merge policy is "${company.config.mergePolicy}": a session cannot merge a pull request itself. Confirm every gate and ask the owner, or set mergePolicy to "auto" deliberately.`,
+        info: { code: 'DIRECTOR_MERGE_POLICY' },
+      }
+    }
+    if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !company.config.allowDirectPush) {
+      return {
+        reason: 'Director refuses a direct push to the default branch. Work on a branch and open a pull request; set allowDirectPush only for an authorised emergency.',
+        info: { code: 'DIRECTOR_PROTECTED_BRANCH' },
+      }
+    }
+    return undefined
+  })
+
+  // ------------------------------------------------------------- control center
+
+  const route = async (req, res) => {
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      const path = url.pathname.replace(/^\/director\/api\/?/, '')
+      if (req.method === 'GET' && (path === 'state' || path === '')) {
+        return json(res, 200, {
+          stats: company.stats(),
+          agents: company.listAgents(),
+          tasks: company.listTasks().slice(0, 300),
+          memory: company.listMemory(),
+          config: company.config,
+          events: company.listEvents(80),
+          kanban: {
+            enabled: company.config.kanban?.enabled !== false,
+            boardTitle: company.config.kanban?.boardTitle ?? 'Director',
+            synced: company.listEvents(200).filter(event => event.type === 'kanban/synced').length,
+            failed: company.listEvents(200).filter(event => event.type === 'kanban/failed').length,
+          },
+          improvements: improver.list().slice(-50),
+          sessions: existsSync(company.dir.sessions) ? company.dir.sessions : null,
+          home: company.home,
+        })
+      }
+      if (req.method === 'POST' && path === 'config') {
+        const body = await readBody(req)
+        return json(res, 200, { ok: true, config: company.updateConfig(body.patch ?? body, 'owner') })
+      }
+      if (req.method === 'POST' && path === 'agents') {
+        const body = await readBody(req)
+        const action = body.action ?? 'update'
+        if (action === 'create') return json(res, 200, { ok: true, agent: company.createAgent(body.agent ?? body, 'owner') })
+        if (action === 'clone') return json(res, 200, { ok: true, agent: company.cloneAgent(body.id, { name: body.name }, 'owner') })
+        if (action === 'delete') return json(res, 200, { ok: true, ...company.deleteAgent(body.id, 'owner') })
+        if (action === 'enable' || action === 'disable') return json(res, 200, { ok: true, agent: company.setAgentEnabled(body.id, action === 'enable', 'owner') })
+        return json(res, 200, { ok: true, agent: company.updateAgent(body.id, body.patch ?? body.agent ?? {}, 'owner') })
+      }
+      if (req.method === 'POST' && path === 'memory') {
+        const body = await readBody(req)
+        if (body.action === 'write') return json(res, 200, { ok: true, ...company.writeMemory(body.scope, body.id, body.content ?? '', 'owner') })
+        if (body.action === 'append') return json(res, 200, { ok: true, ...company.appendMemory(body.scope, body.id, body.content ?? '', 'owner') })
+        return json(res, 200, { ok: true, content: company.readMemory(body.scope, body.id) })
+      }
+      if (req.method === 'POST' && path === 'tasks') {
+        const body = await readBody(req)
+        if (body.action === 'create') return json(res, 200, { ok: true, task: company.addTask(body.task ?? body, 'owner') })
+        return json(res, 200, { ok: true, task: company.updateTask(body.id, body.patch ?? {}, 'owner') })
+      }
+      if (req.method === 'POST' && path === 'kanban') {
+        const body = await readBody(req)
+        if (body.action !== 'sync') return json(res, 400, { ok: false, error: 'only action=sync is supported' })
+        const agent = kanbanAgent
+        if (!agent) return json(res, 409, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        const open = company.listTasks().filter(task => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').slice(0, body.limit ?? 20)
+        let synced = 0
+        for (const task of open) if (await syncKanban(task, agent, 'owner')) synced += 1
+        return json(res, 200, { ok: true, synced, attempted: open.length })
+      }
+      if (req.method === 'POST' && path === 'improve') {
+        const body = await readBody(req)
+        if (body.action === 'list') return json(res, 200, { ok: true, improvements: improver.list() })
+        if (body.action === 'review') return json(res, 200, { ok: true, created: improver.review('owner') })
+        if (!body.id) return json(res, 400, { ok: false, error: `${body.action} requires an id` })
+        if (body.action === 'apply') return json(res, 200, { ok: true, improvement: improver.apply(body.id, 'owner') })
+        if (body.action === 'reject') return json(res, 200, { ok: true, improvement: improver.reject(body.id, body.reason ?? '') })
+        if (body.action === 'revert') return json(res, 200, { ok: true, improvement: improver.revert(body.id, 'owner') })
+        return json(res, 400, { ok: false, error: `unknown improve action "${body.action}"` })
+      }
+      return json(res, 404, { ok: false, error: `unknown Director endpoint "${path}"` })
+    } catch (error) {
+      return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+    }
+  }
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: '/director/api',
+    handler: (req, res) => { void route(req, res) },
+  }), 'dsh-director: control center api')
+
+  ctx.effect(() => () => {
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch {
+        // A failed tool disposal must not block plugin unload.
+      }
+    }
+    company.logEvent('plugin/unloaded', {}, 'plugin')
+  }, 'dsh-director: tools')
+
+  return {
+    company,
+    home: company.home,
+    randomId: () => randomUUID(),
+  }
+}

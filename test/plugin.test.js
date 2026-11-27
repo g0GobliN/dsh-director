@@ -1,0 +1,340 @@
+/**
+ * Host-half integration tests: register the real plugin against a mock cordis
+ * context and drive it the way the harness does (tool calls, lifecycle events,
+ * HTTP route). These assert wiring, not just the pure company model.
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+import { apply } from '../index.js'
+
+const homes = []
+after(() => {
+  for (const home of homes) rmSync(home, { recursive: true, force: true })
+})
+
+function harness(options = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'director-plugin-'))
+  homes.push(home)
+  const state = {
+    tools: [],
+    sections: [],
+    handlers: new Map(),
+    routes: [],
+    guard: null,
+    guards: [],
+    executed: [],
+    children: 0,
+  }
+  const ctx = {
+    tools: {
+      register(definition) {
+        state.tools.push(definition)
+        return () => {}
+      },
+      async execute({ calls }) {
+        state.executed.push(...calls.map(call => ({ name: call.name, args: JSON.parse(call.arguments) })))
+        return {
+          results: calls.map(call => ({
+            callId: call.id,
+            result: { isError: false, value: respond(JSON.parse(call.arguments)), content: [] },
+          })),
+        }
+      },
+      guard(guard) {
+        state.guards.push(guard)
+        // The harness runs every registered guard and stops at the first denial.
+        state.guard = execution => state.guards.map(fn => fn(execution)).find(Boolean)
+        return () => {}
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        state.sections.push(section)
+        return () => {}
+      },
+    },
+    on(event, handler) {
+      state.handlers.set(event, handler)
+    },
+    effect(fn) {
+      fn()
+    },
+    webServer: {
+      register(route) {
+        state.routes.push(route)
+        return () => {}
+      },
+    },
+    subagents: {
+      // The harness resolves a child to its tree root; keep that behavior so the
+      // CEO prompt section can be asserted on both sides.
+      rootOf: agent => agent.root ?? agent,
+      async startActivation(spec) {
+        state.children += 1
+        const childId = `child-${state.children}`
+        spec.signal?.throwIfAborted?.()
+        return { childId, name: spec.name, result: Promise.resolve({ stopReason: 'completed' }) }
+      },
+    },
+  }
+  apply(ctx, { home, ...options })
+  return { ctx, state, home }
+}
+
+const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
+
+function respond(args) {
+  if (args && Array.isArray(args.title) === false && args.title && args.columnId && args.note !== undefined) return { id: 'card-1' }
+  if (args && args.title && args.columnId === undefined) return { id: 'col-1', title: args.title }
+  return { id: 'card-1' }
+}
+
+function toolOf(state, name) {
+  const definition = state.tools.find(item => item.name === name)
+  assert.ok(definition, `tool ${name} is registered`)
+  return definition
+}
+
+test('the plugin registers its tools, prompt section, events and HTTP route', () => {
+  const { state } = harness()
+  const names = state.tools.map(item => item.name)
+  for (const expected of ['director_status', 'director_spawn', 'director_pump', 'director_task', 'director_agents', 'director_config', 'director_memory']) {
+    assert.ok(names.includes(expected), `${expected} is registered`)
+  }
+  assert.equal(state.sections[0].name, 'dsh-director:ceo')
+  assert.equal(state.sections[0].order, 118)
+  assert.ok(state.handlers.has('agent/created'))
+  assert.ok(state.handlers.has('subagent/end'))
+  assert.equal(state.routes[0].kind, 'prefix')
+  assert.equal(state.routes[0].path, '/director/api')
+})
+
+test('every tool schema is object-rooted and renders text', () => {
+  const { state } = harness()
+  for (const definition of state.tools) {
+    assert.equal(definition.parameters.type, 'object', `${definition.name} parameters are object-rooted`)
+    assert.equal(definition.output.schema.type, 'object', `${definition.name} output is object-rooted`)
+    const rendered = definition.output.render({}, { ok: true })
+    assert.equal(rendered[0].type, 'text')
+  }
+})
+
+test('the guard denies raw spawn tools while the pool is enforced', () => {
+  const { state } = harness()
+  assert.ok(state.guard, 'a guard was registered')
+  const denied = state.guard({ name: 'subagent', agent: sessionAgent() })
+  assert.equal(typeof denied.reason, 'string')
+  assert.match(denied.reason, /global worker pool of 2/)
+  assert.equal(denied.info.code, 'DIRECTOR_WORKER_POOL')
+  assert.equal(state.guard({ name: 'subagent_fork' }).info.code, 'DIRECTOR_WORKER_POOL')
+  assert.equal(state.guard({ name: 'workflow' }).info.code, 'DIRECTOR_WORKER_POOL')
+  assert.equal(state.guard({ name: 'bash' }), undefined)
+  assert.equal(state.guard({ name: 'director_spawn' }), undefined)
+})
+
+test('the shell guard blocks merges until the policy allows them', async () => {
+  const { state } = harness()
+  const denied = state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } })
+  assert.equal(denied.info.code, 'DIRECTOR_MERGE_POLICY')
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
+  await toolOf(state, 'director_config').execute({ action: 'set', patch: { mergePolicy: 'auto' } }, {})
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }), undefined)
+})
+
+test('the shell guard refuses a direct push to the default branch', async () => {
+  const { state } = harness()
+  const denied = state.guard({ name: 'bash', arguments: { command: 'git push origin main' } })
+  assert.equal(denied.info.code, 'DIRECTOR_PROTECTED_BRANCH')
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'git push origin feature/x' } }), undefined)
+  await toolOf(state, 'director_config').execute({ action: 'set', patch: { allowDirectPush: true } }, {})
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'git push origin main' } }), undefined)
+})
+
+test('a bundle-level override can lift the spawn guard', () => {
+  const loose = harness({ enforceGlobalSpawn: false })
+  assert.equal(loose.state.guard({ name: 'subagent' }), undefined)
+})
+
+test('the guard follows a runtime limit change', async () => {
+  const { state } = harness()
+  const config = toolOf(state, 'director_config')
+  await config.execute({ patch: { maxWorkers: 4 } })
+  assert.match(state.guard({ name: 'subagent' }).reason, /global worker pool of 4/)
+})
+
+test('session start records the CEO session and seeds session memory', () => {
+  const { state, home } = harness()
+  const agent = sessionAgent('session-boot')
+  state.handlers.get('agent/created')({ agent, source: 'user' })
+  const file = join(home, 'sessions', 'session-boot.json')
+  assert.ok(existsSync(file))
+  const record = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(record.sessionId, 'session-boot')
+  assert.equal(record.agentId, 'agent-session-boot')
+  assert.match(readFileSync(join(home, 'memory', 'sessions', 'session-boot.md'), 'utf8'), /Session session-boot/)
+})
+
+test('the CEO prompt section only renders for the session root', () => {
+  const { state } = harness()
+  const root = sessionAgent()
+  const worker = { ...sessionAgent(), id: 'agent-worker', root }
+  const text = state.sections[0].text({ scope: root })
+  assert.match(text, /Director/)
+  assert.match(text, /worker/i)
+  // rootOf returns the same object for the root; a different agent is not a root
+  assert.equal(state.sections[0].text({ scope: worker }), '')
+})
+
+test('spawn fills the pool, queues the overflow and resumes on release', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-pool')
+  const exec = { agent, signal: new AbortController().signal }
+
+  const first = await spawn.execute({ agent: 'coder', task: 'Implement the endpoint.' }, exec)
+  assert.equal(first.queued, false)
+  assert.equal(first.workerId.length > 0, true)
+  const second = await spawn.execute({ agent: 'qa', task: 'Verify the endpoint.' }, exec)
+  assert.equal(second.queued, false)
+  const third = await spawn.execute({ agent: 'architect', task: 'Review the design.' }, exec)
+  assert.equal(third.queued, true)
+  assert.equal(third.reason, 'worker-limit-reached')
+
+  const status = await toolOf(state, 'director_status').execute({})
+  assert.equal(status.company.activeWorkers, 2)
+  assert.equal(status.company.queued, 1)
+
+  // A finished worker frees its slot and the queued task starts automatically.
+  state.handlers.get('subagent/end')({ id: first.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'done: files changed a.js' }] })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const after = await toolOf(state, 'director_status').execute({})
+  assert.equal(after.company.queued, 0)
+  assert.equal(after.company.review + after.company.running, 3)
+})
+
+test('a worker report moves the task to review with the report text', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-report')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route' }, { agent, signal: new AbortController().signal })
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Accomplishments: added /health' }] })
+  const task = await toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  assert.equal(task.status, 'REVIEW_REQUIRED')
+  assert.match(task.report, /added \/health/)
+})
+
+test('raw spawns are refused before they can create a third worker', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-guard')
+  await spawn.execute({ agent: 'coder', task: 'one' }, { agent, signal: new AbortController().signal })
+  await spawn.execute({ agent: 'qa', task: 'two' }, { agent, signal: new AbortController().signal })
+  const denial = state.guard({ name: 'subagent', agent })
+  assert.ok(denial, 'a third worker cannot be created through the subagent tool')
+})
+
+test('the HTTP route serves state and applies a config write', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const call = (method, url, body) => new Promise((resolve, reject) => {
+    const req = {
+      method,
+      url,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+      },
+    }
+    const chunks = []
+    let statusCode = 200
+    const res = {
+      setHeader() {},
+      set statusCode(value) {
+        statusCode = value
+      },
+      get statusCode() {
+        return statusCode
+      },
+      end(chunk) {
+        if (chunk !== undefined) chunks.push(Buffer.from(String(chunk)))
+        resolve({ status: statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+      },
+    }
+    Promise.resolve(route.handler(req, res)).catch(reject)
+  })
+
+  const stateResponse = await call('GET', '/director/api/state')
+  assert.equal(stateResponse.status, 200)
+  assert.equal(stateResponse.body.stats.company.maxWorkers, 2)
+
+  const write = await call('POST', '/director/api/config', { patch: { maxWorkers: 3, mergePolicy: 'auto-after-checks' } })
+  assert.equal(write.status, 200)
+  assert.equal(write.body.config.maxWorkers, 3)
+  assert.equal(write.body.config.mergePolicy, 'auto-after-checks')
+
+  const bad = await call('POST', '/director/api/config', { patch: { maxWorkers: 0 } })
+  assert.equal(bad.status, 400)
+})
+
+test('the kanban and improve tools are registered with object schemas', () => {
+  const { state } = harness()
+  const names = state.tools.map(item => item.name)
+  assert.ok(names.includes('director_kanban'))
+  assert.ok(names.includes('director_improve'))
+  for (const definition of state.tools) {
+    assert.equal(definition.parameters.type, 'object')
+    assert.equal(definition.output.schema.type, 'object')
+  }
+})
+
+test('spawning a worker mirrors the task onto the kanban board', async () => {
+  const { state } = harness()
+  await toolOf(state, 'director_spawn').execute(
+    { agent: 'coder', task: 'Write the fix', subject: 'Fix login' },
+    { agent: sessionAgent('sess-kanban') },
+  )
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const card = state.executed.find(call => call.name === 'kanban_add_card')
+  assert.ok(card, `a card was created: ${JSON.stringify(state.executed.map(call => call.name))}`)
+  assert.equal(card.args.title, 'Fix login')
+  const task = state.tools.find(item => item.name === 'director_task')
+  const listed = await task.execute({ action: 'list' })
+  assert.ok(listed.tasks[0].kanbanCardId, 'the card id is stored on the task')
+})
+
+test('director_kanban reads the board and mirrors open tasks', async () => {
+  const { state } = harness()
+  const kanban = toolOf(state, 'director_kanban')
+  const board = await kanban.execute({ action: 'board' }, { agent: sessionAgent('sess-k2') })
+  assert.ok(Array.isArray(board.columns))
+  const synced = await kanban.execute({ action: 'sync' }, { agent: sessionAgent('sess-k2') })
+  assert.equal(typeof synced.synced, 'number')
+})
+
+test('the improve tool lists, reviews and refuses a policy change', async () => {
+  const { state } = harness()
+  const improve = toolOf(state, 'director_improve')
+  const listed = await improve.execute({ action: 'list' }, {})
+  assert.deepEqual(listed.improvements, [])
+  await assert.rejects(
+    () => improve.execute({ action: 'propose', kind: 'config', title: 'Disable guard', patch: { patch: { enforceGlobalSpawn: false } } }, {}),
+    /cannot change/,
+  )
+  const created = await improve.execute({ action: 'propose', kind: 'lesson', title: 'A lesson', patch: { text: 'remember' } }, {})
+  assert.equal(created.status, 'proposed')
+  const applied = await improve.execute({ action: 'apply', id: created.id }, {})
+  assert.equal(applied.status, 'applied')
+})
+
+test('the state route carries kanban and improvement sections', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const response = { status: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  await route.handler({ method: 'GET', url: '/director/api/state' }, response)
+  const payload = JSON.parse(response.body)
+  assert.equal(payload.kanban.enabled, true)
+  assert.equal(payload.kanban.boardTitle, 'Director')
+  assert.deepEqual(payload.improvements, [])
+})

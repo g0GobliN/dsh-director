@@ -1,0 +1,56 @@
+{
+  "name": "dsh-director",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Director: a CEO-led autonomous engineering company for DeepSeek Harness with a configurable global worker pool, dynamic specialists, task board, memory scopes and a Company Control Center.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/",
+    "locale/",
+    "docs/",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js",
+    "check": "node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/g0GobliN/dsh-director.git"
+  },
+  "homepage": "https://github.com/g0GobliN/dsh-director#readme",
+  "bugs": {
+    "url": "https://github.com/g0GobliN/dsh-director/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "plugin",
+    "orchestration",
+    "multi-agent",
+    "kanban"
+  ],
+  "license": "MIT"
+}
