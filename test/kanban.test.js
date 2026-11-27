@@ -188,3 +188,22 @@ test('a silent card answer with no card on the board fails instead of guessing',
     /does not show the new card/,
   )
 })
+
+test('a rendered add-list answer resolves the new column by diff', async () => {
+  const columns = [{ id: 'c1', title: 'In Progress' }]
+  let next = 2
+  const render = () => ['Board state:', ...columns.map(column => `· [${column.id}] ${column.title} (0)`)].join('\n')
+  const call = async (name, args) => {
+    if (name === 'kanban_get') return render()
+    if (name === 'kanban_add_column') {
+      columns.push({ id: `c${next++}`, title: args.title })
+      // The legacy answer names the list but does not render the board.
+      return `List added: "${args.title}"`
+    }
+    return { ok: true }
+  }
+  const ids = await createKanbanBridge({ call }).ensureColumns()
+  assert.equal(ids.get('todo'), 'c2')
+  assert.equal(ids.get('review'), 'c3')
+  assert.equal(ids.get('cancelled'), 'c5')
+})
