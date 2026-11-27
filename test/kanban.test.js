@@ -170,22 +170,12 @@ test('the installed host envelope is read: { board: { columns, cards } }', () =>
   assert.equal(cardIdOf({ message: 'Card added to "Todo"\n- [k7] Do work' }), 'k7')
 })
 
-test('a silent card answer is resolved from the board diff, never from a title', async () => {
-  const { call, state } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true })
-  const bridge = createKanbanBridge({ call })
-  // Same subject twice: the second card must not bind to the first.
-  const first = await bridge.syncTask({ id: 't1', subject: 'Alpha', status: 'QUEUED' })
-  const second = await bridge.syncTask({ id: 't2', subject: 'Alpha', status: 'QUEUED' })
-  assert.equal(state.cards.get(first.cardId)?.title, 'Alpha')
-  assert.notEqual(second.cardId, first.cardId)
-})
-
-test('a silent card answer with no card on the board fails instead of guessing', async () => {
-  const { call } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true, dropCard: true })
+test('a card answer without an id is refused, never bound by title', async () => {
+  const { call } = fakeBoard({ columns: [{ id: 'c1', title: 'Todo' }], hideCardId: true })
   const bridge = createKanbanBridge({ call })
   await assert.rejects(
     () => bridge.syncTask({ id: 't1', subject: 'Alpha', status: 'QUEUED' }),
-    /does not show the new card/,
+    /did not report a card id/,
   )
 })
 
