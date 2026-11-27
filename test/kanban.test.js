@@ -43,29 +43,36 @@ test('report comments quote the report and never exceed the note limit', () => {
   assert.ok(comment.length <= 2000)
 })
 
-function fakeBoard({ columns = [], failOn } = {}) {
+function fakeBoard({ columns = [], failOn, refuseOn } = {}) {
   const calls = []
   const state = { columns: columns.map(column => ({ ...column })), cards: new Map(), nextId: 1 }
+  // The installed host answers `{ board: { columns, cards }, message, warnings }`
+  // and `{ error }` on refusal; the fake mirrors that contract, not a simpler one.
+  const envelope = (extra) => ({
+    board: { columns: state.columns.map(column => ({ ...column })), cards: [...state.cards.values()] },
+    warnings: [],
+    ...extra,
+  })
   const call = async (name, args) => {
     calls.push([name, args])
     if (failOn === name) throw new Error(`boom:${name}`)
-    if (name === 'kanban_get') return { columns: state.columns.map(column => ({ ...column, cards: [...state.cards.values()].filter(card => card.columnId === column.id) })) }
+    if (refuseOn === name) return envelope({ error: `refused:${name}` })
+    if (name === 'kanban_get') return envelope({ message: 'Board loaded' })
     if (name === 'kanban_add_column') {
-      const column = { id: `col-${state.nextId++}`, title: args.title }
-      state.columns.push(column)
-      return column
+      state.columns.push({ id: `col-${state.nextId++}`, title: args.title })
+      return envelope({ message: `List added: "${args.title}"` })
     }
     if (name === 'kanban_add_card') {
       const card = { id: `card-${state.nextId++}`, title: args.title, columnId: args.columnId }
       state.cards.set(card.id, card)
-      return card
+      return envelope({ cardId: card.id, message: `Card added to "${state.columns.find(column => column.id === args.columnId)?.title ?? ''}"` })
     }
     if (name === 'kanban_move_card') {
       const card = state.cards.get(args.id)
       if (card) card.columnId = args.columnId
-      return { ok: true }
+      return envelope({ message: 'Card moved' })
     }
-    if (name === 'kanban_add_comment') return { ok: true }
+    if (name === 'kanban_add_comment') return envelope({ message: 'Comment added' })
     throw new Error(`unexpected tool ${name}`)
   }
   return { call, calls, state }
@@ -138,4 +145,30 @@ Labels: New Feature / bug / Feedback
   assert.equal(cardIdOf({ id: 'json-card' }), 'json-card')
   assert.equal(columnIdOf('List added: "Cancelled"\nBoard state:\n· [c7] Cancelled (0)'), 'c7')
   assert.equal(parseBoard({ columns: [{ id: 'x', title: 'Todo' }] }).length, 1)
+})
+
+test('the installed host envelope is read: { board: { columns, cards } }', () => {
+  const answer = {
+    board: {
+      columns: [{ id: 'c1', title: 'Todo' }, { id: 'c2', title: 'In Progress' }],
+      cards: [{ id: 'k5', title: 'Director contract probe', columnId: 'c1' }],
+    },
+    message: 'Board loaded',
+    warnings: [],
+  }
+  assert.deepEqual(parseBoard(answer).map(column => [column.id, column.title, column.cards]), [
+    ['c1', 'Todo', 1],
+    ['c2', 'In Progress', 0],
+  ])
+  // addColumn answers the new board, never the new column id.
+  const added = { board: { columns: [{ id: 'c8', title: 'Cancelled' }], cards: [] }, message: 'List added: "Cancelled"' }
+  assert.equal(columnIdOf(added, 'Cancelled'), 'c8')
+  assert.equal(cardIdOf({ cardId: 'k9', board: { columns: [], cards: [] } }, 'anything'), 'k9')
+  assert.equal(cardIdOf({ board: { columns: [], cards: [{ id: 'k9', title: 'Do work' }] } }, 'do work'), 'k9')
+})
+
+test('a host refusal surfaces as an error instead of an empty board', async () => {
+  const { call } = fakeBoard({ refuseOn: 'kanban_add_column' })
+  const bridge = createKanbanBridge({ call })
+  await assert.rejects(() => bridge.syncTask({ id: 't5', subject: 'Refused', status: 'QUEUED' }), /refused:kanban_add_column/)
 })
