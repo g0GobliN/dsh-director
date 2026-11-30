@@ -31,10 +31,12 @@ only discoverable in a session whose preset lists it. Add this entry to each
 list, keeping the entries already there:
 
 ```yaml
-      customSkillDirs:
-        - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
         - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-director')), 'skills')
 ```
+
+That is one list item: add it under the `customSkillDirs:` key that is already
+there, beside the shipped preset entry (which resolves the preset package and is
+unrelated to Director — leave it exactly as it is).
 
 Adjust the indentation to the list you are editing. `baseUrl` is the Loader
 context URL that every `!!js` expression already sees; `createRequire(baseUrl)`
@@ -42,13 +44,9 @@ resolves `dsh-director` through the profile link, and `dirname(...)` plus
 `skills` points at the package's own directory. Nothing is hardcoded to a
 particular checkout path.
 
-The two rows can be written as plain scalars (above) or, when the surrounding
-lines use the shipped preset's single-quoted style, as:
-
-```yaml
-        - !!js 'process.getBuiltinModule(''node:path'').join(process.getBuiltinModule(''node:path'').dirname(process.getBuiltinModule(''node:module'').createRequire(baseUrl).resolve(''dsh-director'')),
-          ''skills'')'
-```
+Write the item as the plain scalar shown above. If the surrounding entries use
+the shipped preset's single-quoted style, quote the whole scalar and double every
+internal single quote; do not break the expression across lines.
 
 Resolve the package's main entry, not `dsh-director/package.json`: the package
 declares an `exports` map that does not expose `package.json`.
@@ -74,7 +72,7 @@ const { pathToFileURL } = require("node:url")
 const profile = process.argv[1]
 const entry = createRequire(pathToFileURL(join(profile, "package.json"))).resolve("dsh-director")
 const skills = join(dirname(entry), "skills")
-console.log(`registered root: ${skills}`)
+process.stdout.write(`registered root: ${skills}\n`)
 if (!existsSync(join(skills, "director", "SKILL.md"))) {
   console.error("director/SKILL.md is missing under that root")
   process.exit(1)

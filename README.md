@@ -51,10 +51,12 @@ listed in the profile patch:
       - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-director')), 'skills')
 ```
 
-Add that entry beside the directories a profile already lists — keep the
-existing entries — then restart the host. The expression resolves the linked
-package from the profile, so it follows the checkout instead of naming this
-machine.
+Add that one item to the `customSkillDirs` list of every existing
+`skill-filesystem` row — a profile usually has one row per agent preset — and
+keep the entries already in those lists. Do not add a second
+`skill-filesystem` row: a duplicate service definition will not load. Then
+restart the host. The expression resolves the linked package from the profile,
+so it follows the checkout instead of naming this machine.
 
 Two things make the skill available, and they are not redundant:
 
