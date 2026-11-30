@@ -390,6 +390,13 @@ export function apply(ctx, config = {}) {
     const resolve = name => specialistFor(company.listAgents(), name) ?? company.getAgent(name)
     const checker = checkStage ? resolve(agentForStage(flow.stage))?.id : null
     const trusted = Boolean(checker) && String(task.assignee ?? '').split(':')[0] === checker
+    // Without a verifier the card cannot ever be trusted, and re-spawning this
+    // stage would loop forever. Stop it where a human can see why.
+    if (checkStage && !checker) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: no QA specialist is registered to check this card' }, 'controller')
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
     const verdict = parseVerdict(report)
     const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
     const history = recorded(flow, {
@@ -451,8 +458,8 @@ export function apply(ctx, config = {}) {
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
       if (started.queued) {
+        // No worker exists yet; the start that finally runs this card rebinds it.
         company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
-        rebind(null)
       } else if (started.worker?.id) {
         rebind({ stage: step.stage, round: step.round, workerId: started.worker.id })
       }
