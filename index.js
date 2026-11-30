@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, claimAllowance, clearClaim, hasClaim, prNumberOf } from './lib/release.js'
+import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -567,14 +567,14 @@ export function apply(ctx, config = {}) {
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
-        // The claim is the proof the guard admitted this merge: it is written
-        // only when a merge command for this pull request passes the
-        // allowance check, so a MERGED line with no guarded attempt behind it
-        // never closes a card.
-        if (!hasClaim(company.dir.root, mergedPr)) {
+        // The allowance is the proof this merge was reviewed: it is written by
+        // the executor for this exact pull request and head, and it only leaves
+        // the disk below, after GitHub confirms the merge. So a card cannot
+        // close on a report whose merge was never admitted.
+        if (!hasAllowance(company.dir.root, mergedPr)) {
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: 'flow: the merge stage reported MERGED but no guarded merge claimed this card allowance, so no merge is recorded',
+            blocker: 'flow: the merge stage reported MERGED but no allowance stands for this merge, so no merge is recorded',
             flow: { ...history, spawned: null },
           })
           void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -597,6 +597,9 @@ export function apply(ctx, config = {}) {
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
+        // GitHub confirmed the merge at the reviewed head, so the allowance is
+        // spent now and a second merge cannot reuse it.
+        consumeAllowance(company.dir.root, mergedPr)
         settle({
           status: 'COMPLETED',
           prUrl: mergedUrl,
