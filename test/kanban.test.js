@@ -241,3 +241,18 @@ test('a pre-existing column is reused whatever its casing', async () => {
   assert.equal(added[1].columnId, 'c9')
   assert.equal(state.columns.length, 7)
 })
+
+test('a card with a pull request sits in in PR even while a repair runs', async () => {
+  const { state, call } = fakeBoard({})
+  const bridge = createKanbanBridge({ call })
+  const result = await bridge.syncTask({
+    id: 'task_pr',
+    subject: 'Repair the thing',
+    status: 'RUNNING',
+    prUrl: 'https://github.com/g0GobliN/dsh-director/pull/99',
+  })
+  assert.equal(result.column, 'in PR')
+  const inPr = state.columns.find(column => column.title === 'in PR')
+  assert.ok(inPr, 'the in PR column exists')
+  assert.equal([...state.cards.values()][0].columnId, inPr.id)
+})
