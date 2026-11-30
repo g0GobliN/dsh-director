@@ -52,6 +52,9 @@ function harness(options = {}) {
             if (call.name === 'bash') {
               state.merges ??= []
               state.merges.push(args.command)
+              // A host whose shell is unavailable answers an error, not empty
+              // output: the caller must tell "nobody spoke" from "could not ask".
+              if (failTools.has('bash')) return { callId: call.id, result: { isError: true, content: [{ type: 'text', text: 'gh is unavailable' }] } }
               return {
                 callId: call.id,
                 result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', headRefOid: 'ab'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
@@ -667,11 +670,34 @@ test('a comment GitHub reports on the pull request unblocks a card with no recor
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   // The shape `gh pr view --json comments,viewer` answers: the worker's own
   // account is the viewer, so its comment is the one that counts.
-  state.gh = { viewer: 'g0GobliN', comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42', author: { login: 'g0GobliN' }, body: 'Pushed the head pin and said why.' }] }
+  // The note names the card it moved: the same account also posts reviews, so
+  // authorship alone would let a review comment stand in for the worker's note.
+  state.gh = { viewer: 'g0GobliN', comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42', author: { login: 'g0GobliN' }, body: `Pushed the head pin and said why.\n\nDIRECTOR-CARD: ${started.taskId}` }] }
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.prComment, 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42')
+})
+
+test('a failed pull-request lookup blocks on the lookup, not on silence', async () => {
+  const { state } = harness({ failTools: ['bash'] })
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-voice-unverifiable')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const blocked = await waitFor(taskNow, current => current.status === 'BLOCKED', 'the blocked card')
+  // The comment may exist; the host could not ask. Saying "never explained"
+  // would blame the worker for the plugin's own blind spot.
+  assert.match(blocked.blocker, /could not be verified on GitHub/)
+  assert.equal(blocked.flow.stage, 'review')
 })
 
 test('a comment on another pull request does not satisfy the merge gate', async () => {

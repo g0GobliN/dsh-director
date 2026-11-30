@@ -477,7 +477,7 @@ export function apply(ctx, config = {}) {
    * the normal path; this is the retroactive one for a comment posted outside a
    * report, so a card is never blocked on a fact GitHub can answer.
    */
-  async function latestCommentOn(parent, pr) {
+  async function latestCommentOn(parent, pr, taskId) {
     try {
       const outcome = await ctx.tools.execute({
         calls: [{ type: 'tool-call', id: `director-comment-${randomUUID().slice(0, 8)}`, name: 'bash', arguments: JSON.stringify({ command: `gh pr view ${pr} --json comments,viewer` }) }],
@@ -485,16 +485,22 @@ export function apply(ctx, config = {}) {
         agent: parent,
       })
       const first = outcome?.results?.[0]?.result
+      if (first?.isError) return { state: 'unknown', reason: textOf(first.content) || 'the host could not run gh' }
       const raw = typeof first?.value === 'string' ? first.value : typeof first?.value?.output === 'string' ? first.value.output : typeof first?.text === 'string' ? first.text : ''
+      if (!raw) return { state: 'unknown', reason: 'gh answered nothing' }
       const parsed = JSON.parse(raw)
-      const comments = Array.isArray(parsed?.comments) ? parsed.comments : []
-      // Any comment is not evidence that the worker spoke: the account that
-      // pushes is the one whose voice counts.
-      const own = comments.filter(comment => comment?.author?.login && comment.author.login === parsed?.viewer)
-      const url = own.length ? own[own.length - 1]?.url : null
-      return typeof url === 'string' ? url : null
-    } catch {
-      return null
+      if (!parsed || typeof parsed !== 'object') return { state: 'unknown', reason: 'gh answered no pull request' }
+      const comments = Array.isArray(parsed.comments) ? parsed.comments : []
+      // A comment is evidence only when it is the worker's own voice about this
+      // card: the same account may also post reviews, so the author is not
+      // enough — the note has to name the card it moved.
+      const marker = new RegExp(`DIRECTOR-CARD:\\s*${taskId}\\b`)
+      const mine = comments.filter(comment => comment?.author?.login && comment.author.login === parsed.viewer && typeof comment.body === 'string' && marker.test(comment.body))
+      const url = mine.length ? mine[mine.length - 1]?.url : null
+      if (typeof url === 'string' && prNumberOf(url) === pr) return { state: 'found', url }
+      return { state: 'none' }
+    } catch (error) {
+      return { state: 'unknown', reason: error?.message ?? 'the lookup failed' }
     }
   }
 
@@ -686,14 +692,23 @@ export function apply(ctx, config = {}) {
       const cardPr = prNumberOf(prUrl)
       let said = [prCommentOf(report, cardPr), task.prComment, ...(task.flow?.comments ?? [])]
         .find(url => url && (cardPr === null || prNumberOf(url) === cardPr)) ?? null
+      let lookup = null
       if (!said && cardPr !== null) {
         // The card has no record, but the pull request may still carry the
         // discussion: ask GitHub instead of assuming it never happened.
-        said = await latestCommentOn(parent, cardPr)
-        if (said) company.updateTask(task.id, { prComment: said }, 'controller')
+        lookup = await latestCommentOn(parent, cardPr, task.id)
+        if (lookup.state === 'found') {
+          said = lookup.url
+          company.updateTask(task.id, { prComment: said }, 'controller')
+        }
       }
       if (!said) {
-        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer', flow: { ...history, spawned: null } })
+        // A failed lookup is not proof the worker stayed silent, and the two
+        // have different fixes: one retries, the other has to be recorded.
+        const blocker = lookup?.state === 'unknown'
+          ? `flow: the pull-request comment could not be verified on GitHub (${lookup.reason ?? 'the lookup failed'}), so the card is not merged on a guess`
+          : 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer'
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -862,7 +877,7 @@ export function apply(ctx, config = {}) {
       // card has no work to explain, and a goal line for it would be noise.
       if (company.config.goals?.enabled !== false) {
         const stored = company.getTask(task.id) ?? task
-        const goalFile = recordGoal(goalRootOf(agent), { subject: stored.subject, objective: stored.description, taskId: stored.id }, company.config.goals?.maxChars)
+        const goalFile = recordGoal(goalRootOf(company.getAgent(stored.assignee) ?? agent), { subject: stored.subject, objective: stored.description, taskId: stored.id }, company.config.goals?.maxChars)
         if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
       }
       return { queued: false, taskId: task.id, workerId: started.worker.id, childId: started.childId, name: started.name, agent: agent.id, slots: company.availableSlots() }
