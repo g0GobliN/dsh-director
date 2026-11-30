@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createCompany, readJson } from '../lib/core.js'
+import { jsonSafe } from '../lib/json.js'
 import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
 
@@ -601,4 +602,39 @@ test('the kanban card note carries the failure count when there is one', () => {
   assert.match(note, /^Failures: 2$/m)
   assert.match(note, /\*\*Blocker\*\*: failure-limit/)
   assert.doesNotMatch(cardNote({ id: 't2', subject: 'Fine', consecutiveFailures: 0 }), /Failures:/)
+})
+
+test('jsonSafe projects a value onto lossless JSON (issue #7)', () => {
+  const reply = {
+    id: undefined,
+    missing: undefined,
+    ratio: Number.NaN,
+    limit: Number.POSITIVE_INFINITY,
+    when: new Date('2026-01-02T03:04:05.000Z'),
+    big: 12n,
+    flag: false,
+    nested: { keep: 1, gone: undefined },
+    list: [1, undefined, Number.NEGATIVE_INFINITY],
+    instance: new (class Reply { constructor() { this.named = 'value' } })(),
+  }
+  const safe = jsonSafe(reply)
+  assert.deepEqual(JSON.parse(JSON.stringify(safe)), safe)
+  assert.equal(safe.id, null)
+  assert.equal(safe.missing, null)
+  assert.equal(safe.ratio, null)
+  assert.equal(safe.limit, null)
+  assert.equal(safe.when, '2026-01-02T03:04:05.000Z')
+  assert.equal(safe.big, '12')
+  assert.equal(safe.flag, false)
+  assert.deepEqual(safe.nested, { keep: 1, gone: null })
+  assert.deepEqual(safe.list, [1, null, null])
+  assert.deepEqual(safe.instance, { named: 'value' })
+})
+
+test('jsonSafe marks a cycle instead of recursing (issue #7)', () => {
+  const loop = { name: 'loop' }
+  loop.self = loop
+  const safe = jsonSafe(loop)
+  assert.deepEqual(JSON.parse(JSON.stringify(safe)), safe)
+  assert.equal(safe.self, '[Circular]')
 })

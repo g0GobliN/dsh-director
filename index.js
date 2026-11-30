@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
+import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
@@ -785,7 +786,16 @@ export function apply(ctx, config = {}) {
   // -------------------------------------------------------------- model tools
 
   const tool = (definition) => {
-    const dispose = ctx.tools.register(definition)
+    // The host refuses a reply it cannot round-trip through JSON. Project every
+    // handler value once, here, so no tool can answer `undefined`, a Date or a
+    // class instance again (issue #7).
+    const execute = definition.execute
+    const dispose = ctx.tools.register({
+      ...definition,
+      async execute(args, exec) {
+        return jsonSafe(await execute.call(definition, args, exec))
+      },
+    })
     return dispose
   }
 
