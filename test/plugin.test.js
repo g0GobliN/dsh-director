@@ -54,7 +54,7 @@ function harness(options = {}) {
               state.merges.push(args.command)
               return {
                 callId: call.id,
-                result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
+                result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', headRefOid: 'ab'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
               }
             }
             return {
@@ -653,6 +653,24 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   state.gh = { state: 'MERGED', mergeCommit: { oid: 'ef'.repeat(20) } }
   report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => /GitHub merged efef/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.mergeCommit ?? null, null)
+})
+
+test('a merge from a different head than the reviewed one is held', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-moved-head')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  // The pull request merged from a newer head than the one that was reviewed.
+  state.gh = { state: 'MERGED', headRefOid: 'ef'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }
+  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const held = await waitFor(taskNow, now => /merged from efef/.test(now.blocker ?? ''), 'the held card')
+  assert.match(held.blocker, /not the reviewed abab/)
   assert.equal(held.mergeCommit ?? null, null)
 })
 

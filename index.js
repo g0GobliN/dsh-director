@@ -456,7 +456,7 @@ export function apply(ctx, config = {}) {
    * The claim proves a guarded merge command ran; this proves it succeeded, so a
    * merge that failed on a conflict or a protected branch cannot close the card.
    */
-  async function verifyMerged(parent, pr, sha) {
+  async function verifyMerged(parent, pr, sha, pinned) {
     if (!parent || !Number.isInteger(pr)) return { ok: false, reason: 'no host context names the pull request' }
     try {
       const outcome = await ctx.tools.execute({
@@ -475,6 +475,10 @@ export function apply(ctx, config = {}) {
       const payload = typeof raw === 'string' ? JSON.parse(raw) : raw
       const oid = String(payload?.mergeCommit?.oid ?? payload?.mergeCommit ?? '')
       if (payload?.state !== 'MERGED') return { ok: false, reason: `the pull request is ${payload?.state ?? 'unknown'}, not MERGED` }
+      const head = String(payload?.headRefOid ?? '')
+      if (pinned && head && head.toLowerCase() !== String(pinned).toLowerCase()) {
+        return { ok: false, reason: `the pull request merged from ${head}, not the reviewed ${pinned}` }
+      }
       if (oid.toLowerCase() !== String(sha).toLowerCase()) return { ok: false, reason: `GitHub merged ${oid || 'nothing'}, the report says ${sha}` }
       return { ok: true, oid }
     } catch (error) {
@@ -562,7 +566,7 @@ export function apply(ctx, config = {}) {
         // reviewed head is enforced server-side by `--match-head-commit`: gh
         // refuses the merge if the pull request's head moved after the review,
         // so the pinned head cannot be bypassed here.
-        const verified = await verifyMerged(parent, mergedPr, mergedSha)
+        const verified = await verifyMerged(parent, mergedPr, mergedSha, flow.allowanceHeadSha)
         if (!verified.ok) {
           settle({
             status: 'REVIEW_REQUIRED',
@@ -636,6 +640,9 @@ export function apply(ctx, config = {}) {
         // The card remembers which PR its allowance was written for, so the
         // completion check can never be satisfied by another card's token.
         ...(Number.isInteger(step.pr) ? { allowancePr: step.pr } : {}),
+        // The head the reviewer pinned, so completion can prove the pull
+        // request still pointed at the checked commit when it merged.
+        ...(typeof step.headSha === 'string' ? { allowanceHeadSha: step.headSha } : {}),
       },
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
