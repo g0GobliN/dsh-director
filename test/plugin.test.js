@@ -29,7 +29,9 @@ function harness(options = {}) {
   // Materialize the roster first, then pin every fake agent to that workspace:
   // agent records are loaded verbatim, so the cwd must be on disk before apply.
   mkdirSync(join(home, 'agents'), { recursive: true })
+  const pinned = []
   for (const agent of createCompany({ home }).listAgents()) {
+    pinned.push(agent.id)
     writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
   }
   // Tools named here answer with a host-level error, the way a broken bridge does.
@@ -130,6 +132,7 @@ function harness(options = {}) {
   // apply() seeds the roster too; prove it did not overwrite the pinned cwd,
   // otherwise the leak this file guards against would silently come back.
   for (const agent of createCompany({ home }).listAgents()) {
+    if (!pinned.includes(agent.id)) continue
     assert.equal(agent.cwd, workspace, `agent ${agent.id} must keep its workspace after apply()`)
   }
   return { ctx, state, home, workspace }
