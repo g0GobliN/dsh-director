@@ -165,3 +165,10 @@ test('a stage finds its specialist by role, not by the role being its id', () =>
   assert.equal(specialistFor([], 'qa'), null)
   assert.equal(specialistFor(roster, 'reviewer'), null)
 })
+
+test('a FAIL that lists its findings after the verdict is still understood', () => {
+  const report = 'Checked the change.\n\nDIRECTOR-VERDICT: FAIL\n\nFINDINGS:\n- c.mjs:7 drops the retry'
+  const verdict = parseVerdict(report)
+  assert.equal(verdict.verdict, 'fail')
+  assert.deepEqual(verdict.findings, ['c.mjs:7 drops the retry'])
+})

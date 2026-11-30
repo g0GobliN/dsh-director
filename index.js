@@ -344,7 +344,7 @@ export function apply(ctx, config = {}) {
       // only ever consumed by the stage it was spawned for.
       const running = company.getTask(task.id)
       if (running?.flow?.enabled) {
-        const spawned = { stage: running.flow.stage, round: running.flow.round, workerId: reservation.worker.id }
+        const spawned = { stage: running.flow.stage, round: running.flow.round, workerId: reservation.worker.id, childId: started.childId }
         company.updateTask(task.id, { flow: { ...running.flow, spawned } }, 'ceo')
       }
       company.logEvent('worker/spawned', { model: model.inherited ? 'inherit' : model.options, workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
@@ -383,7 +383,10 @@ export function apply(ctx, config = {}) {
     // spawned for the current stage, so a repeated end event for the same worker
     // is a duplicate to ignore rather than a second result to act on.
     const spawned = flow.spawned
-    if (!spawned || !worker?.id || spawned.workerId !== worker.id) return
+    // The claim is the worker that owns this stage; the child id is the same
+    // fact observed through another handle, so either one matching is enough.
+    const mine = spawned && worker?.id && (spawned.workerId === worker.id || (spawned.childId && spawned.childId === worker.id))
+    if (!mine) return
     const checkStage = flow.stage === 'verify' || flow.stage === 'review'
     // A specialist is registered under whatever id the owner gave it, so the
     // role name is resolved to that agent instead of assumed to be its id.
@@ -392,6 +395,11 @@ export function apply(ctx, config = {}) {
     const trusted = Boolean(checker) && String(task.assignee ?? '').split(':')[0] === checker
     // Without a verifier the card cannot ever be trusted, and re-spawning this
     // stage would loop forever. Stop it where a human can see why.
+    if (checkStage && checker && checker === flow.owner) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: the verifier is the implementer, so this card has no independent check' }, 'controller')
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
     if (checkStage && !checker) {
       company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: no QA specialist is registered to check this card' }, 'controller')
       void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -425,7 +433,7 @@ export function apply(ctx, config = {}) {
       // claiming completion.
       settle(prUrl
         ? { status: 'PR_OPEN', prUrl, blocker: null, flow: { ...history, spawned: null } }
-        : { status: 'REVIEW_REQUIRED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
+        : { status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
@@ -461,7 +469,7 @@ export function apply(ctx, config = {}) {
         // No worker exists yet; the start that finally runs this card rebinds it.
         company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
       } else if (started.worker?.id) {
-        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id })
+        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId })
       }
     } catch (error) {
       company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
