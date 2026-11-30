@@ -649,7 +649,7 @@ export function apply(ctx, config = {}) {
       }
       // A change that was never explained on the pull request is not ready to
       // merge: the reviewer has to hear what moved and why.
-      const said = prCommentOf(report) ?? task.prComment ?? null
+      const said = task.prComment ?? prCommentOf(report) ?? null
       if (!said) {
         settle({ status: 'BLOCKED', blocker: 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer', flow: { ...history, spawned: null } })
         void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -799,18 +799,19 @@ export function apply(ctx, config = {}) {
         status: 'PENDING',
         ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: defaultPlan(), planErrors: [], spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
-      // The goal file is the workspace's own record of what it is chasing; the
-      // task is appended there before the worker runs, so a later session can
-      // see the intent even if the card is gone.
-      if (company.config.goals?.enabled !== false) {
-        const goalFile = recordGoal(goalRootOf(agent), { subject: task.subject, objective: task.description, taskId: task.id })
-        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
-      }
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,
         model: args.model,
         reasoningEffort: args.reasoningEffort,
       })
+      // The goal file is the workspace's own record of what it is chasing: the
+      // intent is written down as soon as the task is accepted, so a later
+      // session can see it even if the card is gone. A refused claim wrote
+      // nothing, because no work started.
+      if (!started?.claimDenied && company.config.goals?.enabled !== false) {
+        const goalFile = recordGoal(goalRootOf(agent), { subject: task.subject, objective: task.description, taskId: task.id })
+        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
+      }
       void syncKanban(company.getTask(task.id), exec.agent, 'spawn')
       if (started.queued) {
         // A claim held elsewhere is not this task's own queue position.

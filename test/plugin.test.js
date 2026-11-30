@@ -626,6 +626,30 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   assert.equal(done.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
 })
 
+test('a comment the implementer posted on the pull request carries the card to merge', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-voice')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  // The implementer pushed, so it is the implementer who spoke on the PR.
+  report(started.childId, 'Implemented and pushed.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-7\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  assert.equal(task.prComment, 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-7')
+
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  // The reviewer did not push, so its report has no PR-COMMENT line: the card
+  // still advances on the comment already recorded against it.
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  assert.equal(mergeStage.flow.stage, 'merge')
+})
+
 test('a merge the remote never recorded is held, not completed', async () => {
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
