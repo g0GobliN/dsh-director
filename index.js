@@ -434,13 +434,25 @@ export function apply(ctx, config = {}) {
       blocker: null,
       flow: { ...history, stage: step.stage, round: step.round, spawned: { stage: step.stage, round: step.round } },
     })
+    // The stage records the worker that answers for it, and advanceFlow trusts
+    // only that worker's report. Bind it from the worker that actually started,
+    // and drop a claim that never got one, so a queued or failed start cannot
+    // leave a stale claim behind.
+    const rebind = spawned => {
+      const current = company.getTask(task.id)
+      company.updateTask(task.id, { flow: { ...flowOf(current), spawned } }, 'controller')
+    }
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
       if (started.queued) {
         company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+        rebind(null)
+      } else if (started.worker?.id) {
+        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id })
       }
     } catch (error) {
       company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
+      rebind(null)
     }
     void syncKanban(company.getTask(task.id), parent, 'flow')
   }
