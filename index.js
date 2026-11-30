@@ -418,7 +418,8 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
-    const agent = company.getAgent(agentForStage(step.stage, task.assignee?.split(':')[0] ?? 'coder')) ?? company.getAgent('coder')
+    const implementing = flow.owner ?? String(task.assignee ?? '').split(':')[0] ?? 'coder'
+    const agent = company.getAgent(agentForStage(step.stage, implementing)) ?? company.getAgent('coder')
     if (!agent) {
       settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
       return
@@ -521,7 +522,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
-        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, spawned: { stage: 'implement', round: 1 } } } : {}),
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,

@@ -434,3 +434,72 @@ test('the state route carries kanban and improvement sections', async () => {
   assert.equal(payload.kanban.boardTitle, 'Director')
   assert.deepEqual(payload.improvements, [])
 })
+
+test('a flow card walks implement, verify, repair, review and in PR without a CEO turn', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-flow')
+  const exec = { agent, signal: new AbortController().signal }
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, exec)
+  assert.equal(started.queued, false)
+
+  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  await settle()
+  let task = await taskNow()
+  assert.equal(task.flow.stage, 'verify')
+  assert.match(task.assignee, /^qa:/)
+
+  report(checkerOf(task), 'FINDINGS:\n- a.mjs:3 reads a stale cache\n\nDIRECTOR-VERDICT: FAIL')
+  await settle()
+  task = await taskNow()
+  assert.equal(task.flow.stage, 'repair')
+  assert.equal(task.flow.round, 2)
+  assert.match(task.assignee, /^coder/)
+  assert.match(task.brief, /a\.mjs:3 reads a stale cache/)
+
+  report(checkerOf(task), 'Fixed the cache read.\n\nDIRECTOR-VERDICT: PASS')
+  await settle()
+  task = await taskNow()
+  assert.equal(task.flow.stage, 'verify')
+
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  await settle()
+  task = await taskNow()
+  assert.equal(task.flow.stage, 'review')
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  await settle()
+  task = await taskNow()
+  assert.equal(task.status, 'PR_OPEN')
+  assert.equal(task.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
+})
+
+test('a queued flow card binds the worker that finally runs it', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-queued-flow')
+  const exec = { agent, signal: new AbortController().signal }
+  const blockerA = await spawn.execute({ agent: 'coder', task: 'Hold one' }, exec)
+  const blockerB = await spawn.execute({ agent: 'qa', task: 'Hold two' }, exec)
+  assert.equal(blockerB.queued, false)
+  const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true }, exec)
+  assert.equal(queuedFlow.queued, true)
+
+  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  state.handlers.get('subagent/end')({ id: blockerA.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'one done' }] })
+  await settle()
+
+  const running = await toolOf(state, 'director_task').execute({ action: 'get', id: queuedFlow.taskId })
+  assert.equal(running.status, 'RUNNING')
+  assert.match(running.assignee, /:child-/)
+  const childId = running.assignee.split(':')[1]
+  state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nDIRECTOR-VERDICT: PASS' }] })
+  await settle()
+  const advanced = await toolOf(state, 'director_task').execute({ action: 'get', id: queuedFlow.taskId })
+  assert.equal(advanced.flow.stage, 'verify')
+})
