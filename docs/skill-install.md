@@ -81,7 +81,15 @@ if (!existsSync(join(skills, "director", "SKILL.md"))) {
 ```
 
 It prints `registered root: <checkout>/skills`; the check exits non-zero when the
-skill file is not there. After the restart, the session's skill catalog lists
+skill file is not there.
+
+The script and the host both resolve the same thing: the profile's
+`node_modules/dsh-director` link. The host reaches it through
+`createRequire(baseUrl)`, the script through `createRequire(<profile>/package.json)`,
+and both land on the link target this check reads — so a pass here means the link
+points at a checkout that contains `skills/director/SKILL.md`, which is the
+condition the host's `!!js` expression needs. It is not a substitute for the
+restart: only the restarted host composes the list. After the restart, the session's skill catalog lists
 `director`, and loading it by name returns the frontmatter description that
 starts with "Use when running the Director company flow".
 
