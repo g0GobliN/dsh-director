@@ -27,7 +27,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { describe, latest, record } from './lib/transitions.js'
+import { describe, latest } from './lib/transitions.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 import { dueForSweep, purgeable } from './lib/retention.js'
@@ -626,20 +626,17 @@ export function apply(ctx, config = {}) {
     // The report may request a move; this is the executor's receipt for the
     // move it actually made, or the refusal it made instead. A card is long
     // lived, so the receipt is bounded to the recent decisions (issue #21).
-    // Reading the card fresh keeps a later write from being overwritten.
-    const transition = entry => {
-      const current = company.getTask(task.id)
-      const list = Array.isArray(current?.transitions) ? current.transitions : []
-      return record(list, {
-        from: flow.stage,
-        to: null,
-        // A report that produced a verdict is credited to the worker that
-        // wrote it; an executor refusal names the controller instead.
-        actor: worker?.agentId ?? worker?.agentName ?? 'worker',
-        verdict: null,
-        ...entry,
-      })
-    }
+    // The entry is built here; updateTask appends it to the list that same
+    // write stores, so the read and the append are one snapshot of the card.
+    const transitionEntry = entry => ({
+      from: flow.stage,
+      to: null,
+      // A report that produced a verdict is credited to the worker that
+      // wrote it; an executor refusal names the controller instead.
+      actor: worker?.agentId ?? worker?.agentName ?? 'worker',
+      verdict: null,
+      ...entry,
+    })
     // The report's evidence is read before its verdict is judged: a PASS is
     // worth what it can show. The entries are recorded on the card even when
     // the report is held, so what did run is not lost (issue #22).
@@ -672,7 +669,7 @@ export function apply(ctx, config = {}) {
       company.updateTask(task.id, {
         status: 'BLOCKED',
         blocker,
-        transitions: transition({ actor: 'controller', decision: 'blocked', reason: blocker }),
+        transitions: () => transitionEntry({ actor: 'controller', decision: 'blocked', reason: blocker }),
       }, 'controller')
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
@@ -682,7 +679,7 @@ export function apply(ctx, config = {}) {
       company.updateTask(task.id, {
         status: 'BLOCKED',
         blocker,
-        transitions: transition({ actor: 'controller', decision: 'blocked', reason: blocker }),
+        transitions: () => transitionEntry({ actor: 'controller', decision: 'blocked', reason: blocker }),
       }, 'controller')
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
@@ -708,7 +705,7 @@ export function apply(ctx, config = {}) {
     // itself is unchanged: this records it, it does not gate it.
     const settle = (patch, entry) => company.updateTask(task.id, {
       flow: history,
-      ...(entry ? { transitions: transition(entry) } : {}),
+      ...(entry ? { transitions: () => transitionEntry(entry) } : {}),
       ...patch,
     }, 'controller')
     // A sentence is not a gate: a PASS advances only when this report recorded
@@ -957,7 +954,7 @@ export function apply(ctx, config = {}) {
       company.updateTask(task.id, {
         status: 'BLOCKED',
         blocker,
-        transitions: transition({ actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker }),
+        transitions: () => transitionEntry({ actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker }),
       }, 'controller')
       rebind(null)
     }
@@ -966,7 +963,7 @@ export function apply(ctx, config = {}) {
     // is a request to merge, not an advance to more work.
     if (moved) {
       company.updateTask(task.id, {
-        transitions: transition({
+        transitions: () => transitionEntry({
           decision: step.action === 'merge' ? 'merge' : 'advanced',
           to: step.stage,
           verdict: verdict.verdict,
