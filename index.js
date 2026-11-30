@@ -25,6 +25,7 @@ import {
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
+import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -372,12 +373,38 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /** The workspace a worker reports against: its own cwd, else ours. */
+  function goalRootOf(agent) {
+    return agent?.cwd ?? process.cwd()
+  }
+
+  /** A report that mentions talking on the pull request carries that URL. */
+  /**
+   * The pull request this report says it spoke on. A comment on another pull
+   * request is not a comment on this card's change, so it does not count.
+   */
+  function prCommentOf(report, expected = null) {
+    const match = String(report ?? '').match(/^[ \t>*_`~-]*PR-COMMENT:[ \t]*(https:\/\/\S+)/im)
+    if (!match) return null
+    const said = prNumberOf(match[1])
+    if (expected !== null && said !== expected) return null
+    return match[1]
+  }
+
   async function startWorker(parentAgent, task, agent, signal, override) {
     const subagents = ctx.subagents
     // The automatic pump needs a parent agent for later spawns even when the
     // session-start hook has not run yet (tests, resumed processes).
     if (!ceoBySession.has(sessionIdOf(parentAgent))) ceoBySession.set(sessionIdOf(parentAgent), parentAgent)
     if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
+    // Nothing runs before the workspace can show what it is trying to achieve
+    // — but a goal file that git would publish is worse than no goal file, so a
+    // workspace whose exclude cannot be written gets none.
+    if (company.config.goals?.enabled !== false) {
+      const root = goalRootOf(agent)
+      if (excludeGoals(root)) ensureGoalFile(root)
+      else company.logEvent('goals/not-excluded', { root, reason: 'the repository could not be told to ignore goal files' }, 'controller')
+    }
     const model = resolveModel(agent, override)
     if (model.problem) throw new Error(model.problem)
     // One spawn owns the task. A second Company over the same home (or a second
@@ -446,10 +473,36 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * One card walks the company flow: implement -> verify -> review. A failing
-   * stage sends the same card back for repair, and the report's verdict line is
-   * the only thing that decides it. Every step is mirrored on the board.
+   * Whether the pull request carries a comment at all. The record on the card is
+   * the normal path; this is the retroactive one for a comment posted outside a
+   * report, so a card is never blocked on a fact GitHub can answer.
    */
+  async function latestCommentOn(parent, pr, taskId) {
+    try {
+      const outcome = await ctx.tools.execute({
+        calls: [{ type: 'tool-call', id: `director-comment-${randomUUID().slice(0, 8)}`, name: 'bash', arguments: JSON.stringify({ command: `gh pr view ${pr} --json comments,viewer` }) }],
+        signal: parent?.signal,
+        agent: parent,
+      })
+      const first = outcome?.results?.[0]?.result
+      if (first?.isError) return { state: 'unknown', reason: textOf(first.content) || 'the host could not run gh' }
+      const raw = typeof first?.value === 'string' ? first.value : typeof first?.value?.output === 'string' ? first.value.output : typeof first?.text === 'string' ? first.text : ''
+      if (!raw) return { state: 'unknown', reason: 'gh answered nothing' }
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== 'object') return { state: 'unknown', reason: 'gh answered no pull request' }
+      const comments = Array.isArray(parsed.comments) ? parsed.comments : []
+      // A comment is evidence only when it is the worker's own voice about this
+      // card: the same account may also post reviews, so the author is not
+      // enough — the note has to name the card it moved.
+      const marker = new RegExp(`DIRECTOR-CARD:\\s*${taskId}\\b`)
+      const mine = comments.filter(comment => comment?.author?.login && comment.author.login === parsed.viewer && typeof comment.body === 'string' && marker.test(comment.body))
+      const url = mine.length ? mine[mine.length - 1]?.url : null
+      if (typeof url === 'string' && prNumberOf(url) === pr) return { state: 'found', url }
+      return { state: 'none' }
+    } catch (error) {
+      return { state: 'unknown', reason: error?.message ?? 'the lookup failed' }
+    }
+  }
 
   /**
    * Ask GitHub whether the pull request actually merged at the reported commit.
@@ -486,6 +539,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * One card walks the company flow: implement -> verify -> review. A failing
+   * stage sends the same card back for repair, and the report's verdict line is
+   * the only thing that decides it. Every step is mirrored on the board.
+   */
   async function advanceFlow(task, report, parent, worker) {
     if (!task || !parent || task.flow?.enabled !== true) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
@@ -629,6 +687,31 @@ export function apply(ctx, config = {}) {
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
+      // A change that was never explained on the pull request is not ready to
+      // merge: the reviewer has to hear what moved and why.
+      const cardPr = prNumberOf(prUrl)
+      let said = [prCommentOf(report, cardPr), task.prComment, ...(task.flow?.comments ?? [])]
+        .find(url => url && (cardPr === null || prNumberOf(url) === cardPr)) ?? null
+      let lookup = null
+      if (!said && cardPr !== null) {
+        // The card has no record, but the pull request may still carry the
+        // discussion: ask GitHub instead of assuming it never happened.
+        lookup = await latestCommentOn(parent, cardPr, task.id)
+        if (lookup.state === 'found') {
+          said = lookup.url
+          company.updateTask(task.id, { prComment: said }, 'controller')
+        }
+      }
+      if (!said) {
+        // A failed lookup is not proof the worker stayed silent, and the two
+        // have different fixes: one retries, the other has to be recorded.
+        const blocker = lookup?.state === 'unknown'
+          ? `flow: the pull-request comment could not be verified on GitHub (${lookup.reason ?? 'the lookup failed'}), so the card is not merged on a guess`
+          : 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer'
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
       const allowance = allowMerge({ dir: company.dir.root, prUrl, headSha })
       if (!allowance.ok) {
         settle({ status: 'BLOCKED', blocker: `flow: ${allowance.reason}`, flow: { ...history, spawned: null } })
@@ -645,6 +728,9 @@ export function apply(ctx, config = {}) {
       settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
       return
     }
+    // The comment this report says it posted on the card's pull request, looked
+    // up once so the record and the comment list can never disagree.
+    const stageComment = prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))
     const next = settle({
       status: 'PENDING',
       assignee: agent.id,
@@ -653,11 +739,15 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
+      ...(stageComment ? { prComment: stageComment } : {}),
       ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
       flow: {
         ...history,
+        // Every comment any stage reported, so a review does not have to repeat
+        // what the implementer already said on the pull request.
+        ...(stageComment ? { comments: [...new Set([...(history.comments ?? []), stageComment])] } : {}),
         stage: step.stage,
         round: step.round,
         spawned: null,
@@ -782,6 +872,13 @@ export function apply(ctx, config = {}) {
         // A claim held elsewhere is not this task's own queue position.
         if (!started.claimDenied) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
         return { queued: true, taskId: task.id, reason: started.reason, slots: started.slots, note: `Could not start (${started.reason}); the pool allows ${company.config.maxWorkers} workers and ${company.config.maxPerAgent} per agent. Call director_pump when a slot frees, or wait for the automatic pump.` }
+      }
+      // Only a task that actually started is written down: a queued or refused
+      // card has no work to explain, and a goal line for it would be noise.
+      if (company.config.goals?.enabled !== false) {
+        const stored = company.getTask(task.id) ?? task
+        const goalFile = recordGoal(goalRootOf(company.getAgent(stored.assignee) ?? agent), { subject: stored.subject, objective: stored.description, taskId: stored.id }, company.config.goals?.maxChars)
+        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
       }
       return { queued: false, taskId: task.id, workerId: started.worker.id, childId: started.childId, name: started.name, agent: agent.id, slots: company.availableSlots() }
     },
