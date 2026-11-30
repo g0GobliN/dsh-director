@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { claimAllowance } from '../lib/release.js'
-import { DECISIONS, TRANSITION_LIMIT, describe, latest, record } from '../lib/transitions.js'
+import { DECISIONS, TRANSITION_LIMIT, describe, latest, normaliseList, record } from '../lib/transitions.js'
 
 const homes = []
 after(() => {
@@ -363,4 +363,27 @@ test('director_task get returns the last ten records, raw and rendered', async (
   assert.equal(task.transitionsText.length, 10)
   assert.equal(task.transitionsText[0], describe(list.at(-10)))
   assert.equal(task.transitionsText.at(-1), describe(list.at(-1)))
+})
+
+test('a stored list is normalised, and a rendered line is refused', async () => {
+  const long = Array.from({ length: TRANSITION_LIMIT + 5 }, (_, index) => ({
+    from: `stage-${index}`,
+    to: `stage-${index + 1}`,
+    actor: 'coder',
+    decision: 'advanced',
+  }))
+  assert.equal(normaliseList(long).length, TRANSITION_LIMIT)
+  assert.throws(() => normaliseList(['2026-01-01T00:00:00.000Z coder: implement -> verify advanced']), /must be a record object/)
+  assert.throws(() => normaliseList([{ decision: 'skipped' }]), /unknown decision/)
+
+  const { state, home, company } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent: sessionAgent('session-transition-validate'), signal: new AbortController().signal })
+  // A caller that writes a rendered line back is refused, not stored as an
+  // opaque entry: only records reach the card.
+  assert.throws(() => company.updateTask(started.taskId, { transitions: ['2026-01-01T00:00:00.000Z coder: implement -> verify advanced'] }, 'test'), /must be a record object/)
+  company.updateTask(started.taskId, { transitions: [{ from: 'implement', to: 'verify', actor: 'coder', decision: 'advanced' }] }, 'test')
+  const saved = taskFile(home, started.taskId)
+  assert.equal(saved.transitions.length, 1)
+  assert.deepEqual([saved.transitions[0].from, saved.transitions[0].to, saved.transitions[0].decision], ['implement', 'verify', 'advanced'])
 })
