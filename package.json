@@ -22,8 +22,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js test/flow.test.js test/plan.test.js test/skill.test.js test/release.test.js test/goals.test.js test/evidence.test.js",
-    "check": "node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/json.js && node --check lib/prompt.js && node --check lib/flow.js && node --check lib/kanban.js && node --check lib/plan.js && node --check lib/release.js && node --check lib/goals.js && node --check lib/evidence.js"
+    "test": "node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js test/flow.test.js test/plan.test.js test/skill.test.js test/release.test.js test/goals.test.js test/evidence.test.js test/transitions.test.js",
+    "check": "node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/json.js && node --check lib/prompt.js && node --check lib/flow.js && node --check lib/transitions.js && node --check lib/kanban.js && node --check lib/plan.js && node --check lib/release.js && node --check lib/goals.js && node --check lib/evidence.js"
   },
   "dsh": {
     "bundle": {

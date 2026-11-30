@@ -26,6 +26,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
+import { describe, latest, record } from './lib/transitions.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 
@@ -558,6 +559,23 @@ export function apply(ctx, config = {}) {
     // fact observed through another handle, so either one matching is enough.
     const mine = spawned && worker?.id && (spawned.workerId === worker.id || (spawned.childId && spawned.childId === worker.id))
     if (!mine) return
+    // The report may request a move; this is the executor's receipt for the
+    // move it actually made, or the refusal it made instead. A card is long
+    // lived, so the receipt is bounded to the recent decisions (issue #21).
+    // Reading the card fresh keeps a later write from being overwritten.
+    const transition = entry => {
+      const current = company.getTask(task.id)
+      const list = Array.isArray(current?.transitions) ? current.transitions : []
+      return record(list, {
+        from: flow.stage,
+        to: null,
+        // A report that produced a verdict is credited to the worker that
+        // wrote it; an executor refusal names the controller instead.
+        actor: worker?.agentId ?? worker?.agentName ?? 'worker',
+        verdict: null,
+        ...entry,
+      })
+    }
     // The report's evidence is read before its verdict is judged: a PASS is
     // worth what it can show. The entries are recorded on the card even when
     // the report is held, so what did run is not lost (issue #22).
@@ -586,12 +604,22 @@ export function apply(ctx, config = {}) {
     // Without a verifier the card cannot ever be trusted, and re-spawning this
     // stage would loop forever. Stop it where a human can see why.
     if (checkStage && checker && checker === flow.owner) {
-      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: the verifier is the implementer, so this card has no independent check' }, 'controller')
+      const blocker = 'flow: the verifier is the implementer, so this card has no independent check'
+      company.updateTask(task.id, {
+        status: 'BLOCKED',
+        blocker,
+        transitions: transition({ actor: 'controller', decision: 'blocked', reason: blocker }),
+      }, 'controller')
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
     if (checkStage && !checker) {
-      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: no QA specialist is registered to check this card' }, 'controller')
+      const blocker = 'flow: no QA specialist is registered to check this card'
+      company.updateTask(task.id, {
+        status: 'BLOCKED',
+        blocker,
+        transitions: transition({ actor: 'controller', decision: 'blocked', reason: blocker }),
+      }, 'controller')
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
@@ -612,7 +640,13 @@ export function apply(ctx, config = {}) {
       at: new Date().toISOString(),
     })
     company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length, evidence: evidence.entries.length }, 'controller')
-    const settle = patch => company.updateTask(task.id, { flow: history, ...patch }, 'controller')
+    // Every settle is a decision, so it carries its receipt. The decision
+    // itself is unchanged: this records it, it does not gate it.
+    const settle = (patch, entry) => company.updateTask(task.id, {
+      flow: history,
+      ...(entry ? { transitions: transition(entry) } : {}),
+      ...patch,
+    }, 'controller')
     // A sentence is not a gate: a PASS advances only when this report recorded
     // a command that ran and exited 0 for the stage it is closing. The merge
     // stage is excluded because its own gate is the MERGED commit, not a
@@ -620,28 +654,37 @@ export function apply(ctx, config = {}) {
     // A block the reader cannot finish is not evidence either: a PASS whose
     // bullets are half unreadable waits for a report that says what ran.
     if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
-      settle({
-        status: 'REVIEW_REQUIRED',
-        blocker: `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`,
-      })
+      const blocker = `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`
+      settle(
+        { status: 'REVIEW_REQUIRED', blocker },
+        { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker },
+      )
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
     if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
-      settle({
-        status: 'REVIEW_REQUIRED',
-        blocker: `flow: stage "${flow.stage}" reported PASS without a command that ran, so the card is waiting on evidence`,
-      })
+      const blocker = `flow: stage "${flow.stage}" reported PASS without a command that ran, so the card is waiting on evidence`
+      settle(
+        { status: 'REVIEW_REQUIRED', blocker },
+        { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker },
+      )
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
     if (step.action === 'hold') {
-      settle({ status: 'REVIEW_REQUIRED', blocker: `flow held: ${verdict.reason}` })
+      const blocker = `flow held: ${verdict.reason}`
+      settle(
+        { status: 'REVIEW_REQUIRED', blocker },
+        { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker },
+      )
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
     if (step.action === 'blocked') {
-      settle({ status: 'BLOCKED', blocker: step.reason })
+      settle(
+        { status: 'BLOCKED', blocker: step.reason },
+        { decision: 'blocked', verdict: verdict.verdict, reason: step.reason },
+      )
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
@@ -654,11 +697,12 @@ export function apply(ctx, config = {}) {
         // that ran, otherwise the card is not closed (issue #22).
         const reviewed = reviewEvidence(recordedEvidence, flow.plan, flow.round)
         if (reviewed.length === 0) {
+          const blocker = 'flow: the review stage recorded no passing evidence, so the card is not closed'
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: 'flow: the review stage recorded no passing evidence, so the card is not closed',
+            blocker,
             flow: { ...history, spawned: null },
-          })
+          }, { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker })
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
@@ -673,11 +717,12 @@ export function apply(ctx, config = {}) {
         // racing. A report without a pull request or a full sha cannot be
         // checked, so it is held rather than trusted.
         if (!mergedUrl || !Number.isInteger(mergedPr) || prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
+          const blocker = "flow: the merge stage reported MERGED without naming this card's pull request and a full merge commit, so no merge is recorded"
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: "flow: the merge stage reported MERGED without naming this card's pull request and a full merge commit, so no merge is recorded",
+            blocker,
             flow: { ...history, spawned: null },
-          })
+          }, { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker })
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
@@ -686,11 +731,12 @@ export function apply(ctx, config = {}) {
         // the disk below, after GitHub confirms the merge. So a card cannot
         // close on a report whose merge was never admitted.
         if (!hasAllowance(company.dir.root, mergedPr)) {
+          const blocker = 'flow: the merge stage reported MERGED but no allowance stands for this merge, so no merge is recorded'
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: 'flow: the merge stage reported MERGED but no allowance stands for this merge, so no merge is recorded',
+            blocker,
             flow: { ...history, spawned: null },
-          })
+          }, { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker })
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
@@ -703,11 +749,12 @@ export function apply(ctx, config = {}) {
           // The merge ran but cannot be proven. Drop the claim so the card is
           // not stuck behind it until the window closes.
           clearClaim(company.dir.root, mergedPr)
+          const blocker = `flow: the merge could not be verified against GitHub (${verified.reason}), so the card is not closed`
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: `flow: the merge could not be verified against GitHub (${verified.reason}), so the card is not closed`,
+            blocker,
             flow: { ...history, spawned: null },
-          })
+          }, { actor: 'controller', decision: 'held', verdict: verdict.verdict, reason: blocker })
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
@@ -720,7 +767,7 @@ export function apply(ctx, config = {}) {
           mergeCommit: verified.oid,
           blocker: null,
           flow: { ...history, spawned: null },
-        })
+        }, { decision: 'completed', verdict: verdict.verdict, reason: `merged ${verified.oid}` })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -728,18 +775,21 @@ export function apply(ctx, config = {}) {
       // head commit it reviewed; the allowance binds the shell to that head.
       const prUrl = prUrlOf(report) ?? task.prUrl ?? null
       if (!prUrl) {
-        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
+        const blocker = 'flow: the review passed but the report names no pull request'
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
       const headSha = headShaOf(report)
       if (!headSha) {
-        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no head commit', flow: { ...history, spawned: null } })
+        const blocker = 'flow: the review passed but the report names no head commit'
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
       if (!/^[0-9a-f]{40}$/i.test(headSha)) {
-        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the head commit it names is not a full 40-character sha', flow: { ...history, spawned: null } })
+        const blocker = 'flow: the review passed but the head commit it names is not a full 40-character sha'
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -764,13 +814,14 @@ export function apply(ctx, config = {}) {
         const blocker = lookup?.state === 'unknown'
           ? `flow: the pull-request comment could not be verified on GitHub (${lookup.reason ?? 'the lookup failed'}), so the card is not merged on a guess`
           : 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer'
-        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } })
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
       const allowance = allowMerge({ dir: company.dir.root, prUrl, headSha })
       if (!allowance.ok) {
-        settle({ status: 'BLOCKED', blocker: `flow: ${allowance.reason}`, flow: { ...history, spawned: null } })
+        const blocker = `flow: ${allowance.reason}`
+        settle({ status: 'BLOCKED', blocker, flow: { ...history, spawned: null } }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -781,7 +832,8 @@ export function apply(ctx, config = {}) {
     const implementing = flow.owner ?? 'coder'
     const agent = resolve(agentForStage(step.stage, implementing)) ?? resolve(implementing)
     if (!agent) {
-      settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
+      const blocker = `no specialist registered for the ${step.stage} stage`
+      settle({ status: 'BLOCKED', blocker }, { actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker })
       return
     }
     // The comment this report says it posted on the card's pull request, looked
@@ -814,6 +866,12 @@ export function apply(ctx, config = {}) {
         // request still pointed at the checked commit when it merged.
         ...(typeof step.headSha === 'string' ? { allowanceHeadSha: step.headSha } : {}),
       },
+    }, {
+      // The merge stage is a request to merge, not an advance to more work.
+      decision: step.action === 'merge' ? 'merge' : 'advanced',
+      to: step.stage,
+      verdict: verdict.verdict,
+      reason: step.reason ?? null,
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
     // only that worker's report. Bind it from the worker that actually started,
@@ -832,7 +890,15 @@ export function apply(ctx, config = {}) {
         rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId })
       }
     } catch (error) {
-      company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
+      // The decision to advance was already recorded; this refusal is that the
+      // next stage could not be started, so it gets its own receipt. The card
+      // stayed where it was, and the reason names the stage that failed.
+      const blocker = `the ${step.stage} stage could not start: ${String(error?.message ?? error)}`
+      company.updateTask(task.id, {
+        status: 'BLOCKED',
+        blocker,
+        transitions: transition({ actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker }),
+      }, 'controller')
       rebind(null)
     }
     void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -1016,7 +1082,9 @@ export function apply(ctx, config = {}) {
       if (args.action === 'get') {
         const task = company.getTask(args.id)
         if (!task) throw new Error(`unknown task "${args.id}"`)
-        return task
+        // The operator asks "why is this card here": answer with the recent
+        // decisions as one line each, not the raw objects behind them.
+        return { ...task, transitions: latest(task.transitions, 10).map(describe) }
       }
       if (args.action === 'create') {
         if (!args.subject) throw new Error('create requires a subject')
