@@ -665,7 +665,9 @@ test('a comment GitHub reports on the pull request unblocks a card with no recor
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
   report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
-  state.gh = { comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42' }] }
+  // The shape `gh pr view --json comments,viewer` answers: the worker's own
+  // account is the viewer, so its comment is the one that counts.
+  state.gh = { viewer: 'g0GobliN', comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42', author: { login: 'g0GobliN' }, body: 'Pushed the head pin and said why.' }] }
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')

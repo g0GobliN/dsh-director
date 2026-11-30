@@ -397,11 +397,13 @@ export function apply(ctx, config = {}) {
     // session-start hook has not run yet (tests, resumed processes).
     if (!ceoBySession.has(sessionIdOf(parentAgent))) ceoBySession.set(sessionIdOf(parentAgent), parentAgent)
     if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
-    // Nothing runs before the workspace can show what it is trying to achieve.
+    // Nothing runs before the workspace can show what it is trying to achieve
+    // — but a goal file that git would publish is worse than no goal file, so a
+    // workspace whose exclude cannot be written gets none.
     if (company.config.goals?.enabled !== false) {
       const root = goalRootOf(agent)
-      excludeGoals(root)
-      ensureGoalFile(root)
+      if (excludeGoals(root)) ensureGoalFile(root)
+      else company.logEvent('goals/not-excluded', { root, reason: 'the repository could not be told to ignore goal files' }, 'controller')
     }
     const model = resolveModel(agent, override)
     if (model.problem) throw new Error(model.problem)
@@ -478,14 +480,18 @@ export function apply(ctx, config = {}) {
   async function latestCommentOn(parent, pr) {
     try {
       const outcome = await ctx.tools.execute({
-        calls: [{ type: 'tool-call', id: `director-comment-${randomUUID().slice(0, 8)}`, name: 'bash', arguments: JSON.stringify({ command: `gh pr view ${pr} --json comments` }) }],
+        calls: [{ type: 'tool-call', id: `director-comment-${randomUUID().slice(0, 8)}`, name: 'bash', arguments: JSON.stringify({ command: `gh pr view ${pr} --json comments,viewer` }) }],
         signal: parent?.signal,
         agent: parent,
       })
       const first = outcome?.results?.[0]?.result
       const raw = typeof first?.value === 'string' ? first.value : typeof first?.value?.output === 'string' ? first.value.output : typeof first?.text === 'string' ? first.text : ''
       const parsed = JSON.parse(raw)
-      const url = Array.isArray(parsed?.comments) && parsed.comments.length ? parsed.comments[parsed.comments.length - 1]?.url : null
+      const comments = Array.isArray(parsed?.comments) ? parsed.comments : []
+      // Any comment is not evidence that the worker spoke: the account that
+      // pushes is the one whose voice counts.
+      const own = comments.filter(comment => comment?.author?.login && comment.author.login === parsed?.viewer)
+      const url = own.length ? own[own.length - 1]?.url : null
       return typeof url === 'string' ? url : null
     } catch {
       return null
@@ -707,6 +713,9 @@ export function apply(ctx, config = {}) {
       settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
       return
     }
+    // The comment this report says it posted on the card's pull request, looked
+    // up once so the record and the comment list can never disagree.
+    const stageComment = prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))
     const next = settle({
       status: 'PENDING',
       assignee: agent.id,
@@ -715,7 +724,7 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
-      ...(prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : null) ? { prComment: prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : null) } : {}),
+      ...(stageComment ? { prComment: stageComment } : {}),
       ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
@@ -723,9 +732,7 @@ export function apply(ctx, config = {}) {
         ...history,
         // Every comment any stage reported, so a review does not have to repeat
         // what the implementer already said on the pull request.
-        ...(prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))
-          ? { comments: [...new Set([...(history.comments ?? []), prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))])] }
-          : {}),
+        ...(stageComment ? { comments: [...new Set([...(history.comments ?? []), stageComment])] } : {}),
         stage: step.stage,
         round: step.round,
         spawned: null,
