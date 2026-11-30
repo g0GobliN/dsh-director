@@ -51,7 +51,13 @@ function readJson(path, label) {
     return { error: `${label} missing or unreadable` }
   }
   try {
-    return { value: JSON.parse(text) }
+    const value = JSON.parse(text)
+    // The state files are objects; an array or scalar parsed without throwing
+    // is still not a state file, so it is an `unknown` reason, not a value.
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      return { error: `${label} invalid` }
+    }
+    return { value }
   } catch {
     return { error: `${label} invalid` }
   }
@@ -109,8 +115,13 @@ function notify(message) {
 
 function check(options) {
   const decision = decide(readState(options.home))
-  console.log(decision.message)
   if (decision.level === 'critical') notify(decision.message)
+  return decision
+}
+
+/** Emit the one documented line and turn the decision into the exit code. */
+function report(decision) {
+  process.stdout.write(`${decision.message}\n`)
   return decision.level === 'critical' ? 2 : 0
 }
 
@@ -120,16 +131,35 @@ export async function main(argv = process.argv.slice(2)) {
     console.log(`unknown ${options.error}`)
     return 0
   }
-  if (!options.loop) return check(options)
+  if (!options.loop) return report(check(options))
   let stopped = false
+  let cancelWait = null
   const stop = () => {
     stopped = true
+    // Wake the pending interval immediately instead of waiting it out.
+    cancelWait?.()
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
-  while (!stopped) {
-    check(options)
-    if (!stopped) await new Promise(done => setTimeout(done, options.interval))
+  try {
+    while (!stopped) {
+      report(check(options))
+      if (stopped) break
+      await new Promise(resolve => {
+        const timer = setTimeout(() => {
+          cancelWait = null
+          resolve()
+        }, options.interval)
+        cancelWait = () => {
+          clearTimeout(timer)
+          cancelWait = null
+          resolve()
+        }
+      })
+    }
+  } finally {
+    process.removeListener('SIGINT', stop)
+    process.removeListener('SIGTERM', stop)
   }
   return 0
 }

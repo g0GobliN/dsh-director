@@ -4,7 +4,7 @@
  * compare it after every run.
  */
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -124,4 +124,39 @@ test('an empty or incomplete state home is unknown and exits 0', (t) => {
   const partialRun = run(partial)
   assert.equal(partialRun.status, 0)
   assert.match(partialRun.stdout, /^unknown company\.json/)
+})
+
+test('loop mode exits promptly on SIGTERM instead of waiting out the interval', async (t) => {
+  const home = stateHome({ workers: { active: [], queue: [] }, company: { maxWorkers: 2 } })
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const child = spawn(process.execPath, [SCRIPT, '--home', home, '--interval', '60000'], {
+    env: { ...process.env, PATH: '/nonexistent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  t.after(() => {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // Already exited.
+    }
+  })
+  // The first check must land before the signal, otherwise this tests nothing.
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('the guard printed no first check')), 5000)
+    child.stdout.once('data', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+  const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })))
+  const started = Date.now()
+  child.kill('SIGTERM')
+  const result = await Promise.race([
+    exited,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('the guard did not exit after SIGTERM')), 5000)),
+  ])
+  const elapsed = Date.now() - started
+  assert.equal(result.signal, null, 'a handler that returns cleanly exits by code')
+  assert.equal(result.code, 0)
+  assert.ok(elapsed < 3000, `shutdown took ${elapsed}ms with a 60s interval`)
 })

@@ -130,7 +130,16 @@ export function apply(ctx, config = {}) {
       // A task whose mirror stays broken must be visible on the Director board,
       // not only in an event stream.
       onTerminalFailure: (taskId, reason) => {
-        if (company.getTask(taskId)) company.updateTask(taskId, { blocker: 'kanban-mirror' }, 'director')
+        const task = company.getTask(taskId)
+        if (task) {
+          const existing = task.blocker ? String(task.blocker) : ''
+          // A real blocker already explains why the task stopped; the mirror
+          // failure is secondary and must not erase it.
+          if (!existing) company.updateTask(taskId, { blocker: 'kanban-mirror' }, 'director')
+          else if (!existing.includes('kanban-mirror')) {
+            company.updateTask(taskId, { blocker: `${existing}; kanban-mirror` }, 'director')
+          }
+        }
         company.logEvent('kanban/failed', { taskId, reason, error: reason }, 'director')
       },
     },
@@ -167,9 +176,13 @@ export function apply(ctx, config = {}) {
       }
       company.logEvent('kanban/synced', { taskId: task.id, cardId: link?.cardId ?? null, column: link?.column ?? null, reason }, 'director')
       return link
-    } catch {
-      // The bridge reports the terminal failure itself: it sets the
-      // `kanban-mirror` blocker and logs the existing `kanban/failed` event.
+    } catch (error) {
+      // The bridge reports a terminal failure through `onTerminalFailure`; this
+      // fallback keeps the event stream honest when it did not report (a bridge
+      // configured without that hook).
+      if (!error?.kanbanReported) {
+        company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
+      }
       return null
     }
   }
