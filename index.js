@@ -10,6 +10,16 @@ import { createCompany } from './lib/core.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
+import {
+  agentForStage,
+  flowOf,
+  nextStep,
+  parseVerdict,
+  prUrlOf,
+  recorded,
+  stageBrief,
+  stageSubject,
+} from './lib/flow.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -248,6 +258,7 @@ export function apply(ctx, config = {}) {
     const finished = worker.taskId ? company.getTask(worker.taskId) : null
     const parent = ceoBySession.get(worker.sessionId) ?? null
     if (finished) void syncKanban(finished, parent, 'report')
+    if (finished && parent) void advanceFlow(finished, report, parent)
     selfReview(parent, info.stopReason !== 'completed')
     queueMicrotask(() => {
       void autoPump(worker.sessionId)
@@ -351,6 +362,66 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * One card walks the company flow: implement -> verify -> review. A failing
+   * stage sends the same card back for repair, and the report's verdict line is
+   * the only thing that decides it. Every step is mirrored on the board.
+   */
+  async function advanceFlow(task, report, parent) {
+    if (!task || !parent || task.flow?.enabled !== true) return
+    if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
+    const flow = flowOf(task)
+    const verdict = parseVerdict(report)
+    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds })
+    const history = recorded(flow, {
+      stage: flow.stage,
+      verdict: verdict.verdict,
+      action: step.action,
+      findings: verdict.findings,
+      at: new Date().toISOString(),
+    })
+    company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length }, 'controller')
+    const settle = patch => company.updateTask(task.id, { flow: history, ...patch }, 'controller')
+    if (step.action === 'hold') {
+      settle({ status: 'REVIEW_REQUIRED', blocker: `flow held: ${verdict.reason}` })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (step.action === 'blocked') {
+      settle({ status: 'BLOCKED', blocker: step.reason })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (step.action === 'merge') {
+      const prUrl = prUrlOf(report) ?? task.prUrl ?? null
+      settle(prUrl ? { status: 'PR_OPEN', prUrl, blocker: null } : { status: 'COMPLETED', blocker: null })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    const agent = company.getAgent(agentForStage(step.stage, task.assignee?.split(':')[0] ?? 'coder')) ?? company.getAgent('coder')
+    if (!agent) {
+      settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
+      return
+    }
+    const next = settle({
+      status: 'PENDING',
+      assignee: agent.id,
+      subject: stageSubject(task.subject, step.stage, step.round),
+      brief: stageBrief(task, step, verdict.findings),
+      findings: verdict.findings,
+      report: null,
+      blocker: null,
+      flow: { ...history, stage: step.stage, round: step.round },
+    })
+    try {
+      const started = await startWorker(parent, next, agent, undefined, {})
+      if (started.queued) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+    } catch (error) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
+    }
+    void syncKanban(company.getTask(task.id), parent, 'flow')
+  }
+
   // -------------------------------------------------------------- model tools
 
   const tool = (definition) => {
@@ -404,6 +475,7 @@ export function apply(ctx, config = {}) {
         acceptance: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria the report must satisfy.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files this worker owns. Do not overlap with another running worker.' },
         projectId: { type: 'string', description: 'Project id for project memory (default: default).' },
+        flow: { type: 'boolean', description: 'Run the company flow on this card: after the worker reports, the card advances to verify, then review, and a failing stage sends it back for repair, without further CEO turns. Default false; the chained stages always carry it.' },
       },
       required: ['agent', 'task'],
       additionalProperties: false,
@@ -427,6 +499,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3 } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,

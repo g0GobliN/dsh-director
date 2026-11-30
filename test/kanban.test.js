@@ -7,17 +7,19 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment } from '../lib/kanban.js'
 
-test('statuses map onto the five workflow columns', () => {
+test('statuses map onto the workflow columns', () => {
   assert.equal(columnTitleFor('PENDING'), 'Todo')
   assert.equal(columnTitleFor('QUEUED'), 'Todo')
   assert.equal(columnTitleFor('BLOCKED'), 'Todo')
   assert.equal(columnTitleFor('RUNNING'), 'In Progress')
   assert.equal(columnTitleFor('ASSIGNED'), 'In Progress')
   assert.equal(columnTitleFor('REVIEW_REQUIRED'), 'Review')
+  assert.equal(columnTitleFor('PR_OPEN'), 'in PR')
   assert.equal(columnTitleFor('COMPLETED'), 'Done')
+  assert.equal(columnTitleFor('FAILED'), 'Cancelled')
   assert.equal(columnTitleFor('CANCELLED'), 'Cancelled')
   assert.equal(columnTitleFor('nonsense'), 'Todo')
-  assert.equal(COLUMNS.length, 5)
+  assert.equal(COLUMNS.length, 6)
 })
 
 test('the card body carries what a human needs to act', () => {
@@ -88,7 +90,7 @@ test('the bridge creates missing columns, adds a card and reuses it', async () =
   assert.equal(first.column, 'Todo')
   assert.ok(first.cardId)
   const added = calls.filter(([name]) => name === 'kanban_add_column').map(([, args]) => args.title)
-  assert.deepEqual(added, ['Todo', 'In Progress', 'Review', 'Done', 'Cancelled'])
+  assert.deepEqual(added, ['Todo', 'In Progress', 'Review', 'in PR', 'Done', 'Cancelled'])
 
   const second = await bridge.syncTask({ id: 't1', subject: 'Do work', status: 'RUNNING', kanbanCardId: first.cardId })
   assert.equal(second.cardId, first.cardId)
@@ -117,7 +119,7 @@ test('a board failure surfaces instead of being swallowed by the bridge', async 
 
 test('an existing board is not duplicated', async () => {
   const { call, calls } = fakeBoard({
-    columns: ['Todo', 'In Progress', 'Review', 'Done', 'Cancelled'].map((title, index) => ({ id: `existing-${index}`, title })),
+    columns: ['Todo', 'In Progress', 'Review', 'in PR', 'Done', 'Cancelled'].map((title, index) => ({ id: `existing-${index}`, title })),
   })
   const bridge = createKanbanBridge({ call })
   const link = await bridge.syncTask({ id: 't4', subject: 'Existing board', status: 'RUNNING' })
@@ -195,7 +197,7 @@ test('a rendered add-list answer resolves the new column by diff', async () => {
   const ids = await createKanbanBridge({ call }).ensureColumns()
   assert.equal(ids.get('todo'), 'c2')
   assert.equal(ids.get('review'), 'c3')
-  assert.equal(ids.get('cancelled'), 'c5')
+  assert.equal(ids.get('cancelled'), 'c6')
 })
 
 test('a created list id that the answer board does not title is not trusted', async () => {

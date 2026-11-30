@@ -1,0 +1,99 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  agentForStage,
+  findingsOf,
+  flowOf,
+  nextStep,
+  parseVerdict,
+  recorded,
+  stageBrief,
+  stageSubject,
+} from '../lib/flow.js'
+
+const PASS = 'Did the work.\n\nDIRECTOR-VERDICT: PASS'
+const FAIL = 'Found two problems.\n\nFINDINGS:\n- a.mjs:12 reads a stale cache\n- b.mjs:4 tests the wrong branch\n\nDIRECTOR-VERDICT: FAIL'
+
+test('a report without a verdict is held, never guessed', () => {
+  const verdict = parseVerdict('Looks fine to me.')
+  assert.equal(verdict.verdict, null)
+  assert.equal(verdict.findings.length, 0)
+  assert.match(verdict.reason, /DIRECTOR-VERDICT/)
+})
+
+test('a pass is read from the marker line, whatever surrounds it', () => {
+  assert.equal(parseVerdict(PASS).verdict, 'pass')
+  assert.equal(parseVerdict('> **DIRECTOR-VERDICT: PASS**').verdict, 'pass')
+  assert.equal(parseVerdict('DIRECTOR-VERDICT: fail').verdict, 'fail')
+})
+
+test('a failure carries its findings', () => {
+  const verdict = parseVerdict(FAIL)
+  assert.equal(verdict.verdict, 'fail')
+  assert.deepEqual(verdict.findings, ['a.mjs:12 reads a stale cache', 'b.mjs:4 tests the wrong branch'])
+})
+
+test('findings stop at the next heading and ignore duplicates', () => {
+  const text = ['FINDINGS:', '- same', '- same', '', '## Notes', '- not a finding', 'DIRECTOR-VERDICT: FAIL'].join('\n')
+  assert.deepEqual(findingsOf(text), ['same'])
+})
+
+test('a failure with no findings is reported as such', () => {
+  assert.match(parseVerdict('DIRECTOR-VERDICT: FAIL').reason, /without naming a finding/)
+})
+
+test('implementation advances to verification, verification to review, review to merge', () => {
+  assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'verify', verdict: 'pass', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'review', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'review', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'merge', stage: 'review', round: 2 })
+})
+
+test('a failing stage goes back to repair and counts the round', () => {
+  assert.deepEqual(nextStep({ stage: 'implement', verdict: 'fail', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'repair', round: 2 })
+  assert.deepEqual(nextStep({ stage: 'verify', verdict: 'fail', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'repair', round: 3 })
+})
+
+test('the flow stops after the last round instead of looping forever', () => {
+  const step = nextStep({ stage: 'review', verdict: 'fail', round: 3, maxRounds: 3 })
+  assert.equal(step.action, 'blocked')
+  assert.match(step.reason, /3 round/)
+})
+
+test('a missing verdict holds instead of advancing', () => {
+  assert.equal(nextStep({ stage: 'implement', verdict: null, round: 1, maxRounds: 3 }).action, 'hold')
+})
+
+test('unknown stages and rounds fall back to safe defaults', () => {
+  assert.deepEqual(nextStep({ stage: 'nonsense', verdict: 'pass' }), { action: 'spawn', stage: 'verify', round: 1 })
+  const flow = flowOf({ flow: { stage: 'review', round: 2 } })
+  assert.equal(flow.stage, 'review')
+  assert.equal(flow.round, 2)
+  assert.equal(flow.maxRounds, 3)
+  assert.equal(flow.enabled, true)
+})
+
+test('checks go to QA, implementation stays with the coder', () => {
+  assert.equal(agentForStage('verify'), 'qa')
+  assert.equal(agentForStage('review'), 'qa')
+  assert.equal(agentForStage('repair', 'coder-copy-313a'), 'coder-copy-313a')
+  assert.equal(agentForStage('implement', 'coder-copy-4747'), 'coder-copy-4747')
+})
+
+test('the card keeps its subject and gains a stage prefix', () => {
+  assert.equal(stageSubject('[implement] Ship the parser', 'verify'), '[verify] Ship the parser')
+  assert.equal(stageSubject('Ship the parser', 'repair', 2), '[repair r2] Ship the parser')
+})
+
+test('each stage gets its own brief', () => {
+  assert.match(stageBrief({}, { stage: 'verify' }, []), /Verify the previous stage/)
+  assert.match(stageBrief({}, { stage: 'review' }, []), /as a reviewer/)
+  assert.match(stageBrief({}, { stage: 'repair' }, ['a.mjs:12 stale cache']), /- a.mjs:12 stale cache/)
+  assert.match(stageBrief({}, { action: 'blocked', stage: 'review', reason: 'tired' }, []), /tired/)
+})
+
+test('history keeps only the last ten entries', () => {
+  let flow = flowOf({})
+  for (let index = 0; index < 12; index += 1) flow = recorded(flow, { stage: 'implement', verdict: 'pass', at: String(index) })
+  assert.equal(flow.history.length, 10)
+  assert.equal(flow.history.at(-1).at, '11')
+})
