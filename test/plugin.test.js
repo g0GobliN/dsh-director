@@ -540,7 +540,7 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
 
-  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   await settle()
   let task = await taskNow()
   assert.equal(task.flow.stage, 'verify')
@@ -554,17 +554,17 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   assert.match(task.assignee, /^coder/)
   assert.match(task.brief, /a\.mjs:3 reads a stale cache/)
 
-  report(checkerOf(task), 'Fixed the cache read.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Fixed the cache read.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   await settle()
   task = await taskNow()
   assert.equal(task.flow.stage, 'verify')
 
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   await settle()
   task = await taskNow()
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(task.flow.stage, 'merge')
   assert.match(task.assignee, /^coder/)
@@ -588,6 +588,43 @@ async function waitFor(taskNow, predicate, label) {
 // it: the spawned binding is what admits the next report, so poll for both.
 const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.stage === name
 
+test('a PASS that names the command it ran advances the card and records the evidence', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-evidence-pass')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
+  const task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  assert.equal(task.flow.stage, 'verify')
+  // One entry per command, each stamped with the stage that ran it, the
+  // workspace it ran in, the worker and when it was reported.
+  assert.deepEqual(task.evidence.map(entry => [entry.stage, entry.command, entry.exitCode]), [
+    ['implement', 'npm test', 0],
+    ['implement', 'npm run check', 0],
+  ])
+  for (const entry of task.evidence) {
+    assert.equal(entry.cwd, home)
+    assert.equal(typeof entry.workerId, 'string')
+    assert.match(entry.at, /^\d{4}-\d{2}-\d{2}T/)
+  }
+})
+
+test('a PASS with no command that ran holds the card and names the stage', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-evidence-missing')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  // A sentence is not a gate: this says PASS but names no command that ran.
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented the route.\n\nDIRECTOR-VERDICT: PASS' }] })
+  const held = await waitFor(taskNow, now => /without a command that ran/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.flow.stage, 'implement')
+  assert.equal(held.status, 'REVIEW_REQUIRED')
+  assert.equal(held.blocker, 'flow: stage "implement" reported PASS without a command that ran, so the card is waiting on evidence')
+  assert.deepEqual(held.evidence, [])
+})
+
 // Walk a flow card from spawn to a trusted review PASS, then hand back the task
 // as the review stage left it. Shared by the merge tests below.
 async function walkToReview(state, started) {
@@ -598,9 +635,9 @@ async function walkToReview(state, started) {
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
 
-  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   return { task, taskNow, report, checkerOf }
 }
@@ -613,7 +650,7 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.status, 'RUNNING')
@@ -623,6 +660,8 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   assert.match(mergeStage.brief, /abababababababababababababababababababab/)
   assert.match(mergeStage.brief, /gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab/)
   assert.match(mergeStage.brief, /MERGED <merge-commit-sha>/)
+  // The review's own run is on the record before the merge gate may close.
+  assert.deepEqual(mergeStage.evidence.filter(entry => entry.stage === 'review' && entry.exitCode === 0).map(entry => entry.command), ['npm test'])
 
   // The shell spends the allowance exactly as the guard would; the MERGED line
   // alone would leave the token on disk and the card open.
@@ -646,15 +685,15 @@ test('a comment the implementer posted on the pull request carries the card to m
   const checkerOf = task => task.assignee.split(':')[1]
 
   // The implementer pushed, so it is the implementer who spoke on the PR.
-  report(started.childId, 'Implemented and pushed.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-7\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented and pushed.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-7\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
   assert.equal(task.prComment, 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-7')
 
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   // The reviewer did not push, so its report has no PR-COMMENT line: the card
   // still advances on the comment already recorded against it.
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
 })
@@ -670,16 +709,16 @@ test('a comment GitHub reports on the pull request unblocks a card with no recor
 
   // Nobody echoed the comment in a report, and the record is empty — but the
   // pull request does carry the discussion, so the card is not falsely blocked.
-  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   // The shape `gh pr view --json comments,viewer` answers: the worker's own
   // account is the viewer, so its comment is the one that counts.
   // The note names the card it moved: the same account also posts reviews, so
   // authorship alone would let a review comment stand in for the worker's note.
   state.gh = { viewer: 'g0GobliN', comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42', author: { login: 'g0GobliN' }, body: `Pushed the head pin and said why.\n\nDIRECTOR-CARD: ${started.taskId}` }] }
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.prComment, 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42')
@@ -694,11 +733,11 @@ test('a failed pull-request lookup blocks on the lookup, not on silence', async 
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
 
-  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const blocked = await waitFor(taskNow, current => current.status === 'BLOCKED', 'the blocked card')
   // The comment may exist; the host could not ask. Saying "never explained"
   // would blame the worker for the plugin's own blind spot.
@@ -715,13 +754,13 @@ test('a comment on another pull request does not satisfy the merge gate', async 
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
 
-  report(started.childId, 'Implemented.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/98#issuecomment-7\n\nDIRECTOR-VERDICT: PASS')
+  report(started.childId, 'Implemented.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/98#issuecomment-7\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   // The card merges pull/99; the recorded comment is on pull/98, so it is not
   // evidence that this change was ever explained.
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const blocked = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
   assert.match(blocked.blocker, /no pull-request comment was recorded/)
 })
@@ -733,7 +772,7 @@ test('a merge the remote never recorded is held, not completed', async () => {
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The command was admitted (the claim exists) but GitHub still shows it open.
@@ -753,7 +792,7 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   state.gh = { state: 'MERGED', mergeCommit: { oid: 'ef'.repeat(20) } }
@@ -769,7 +808,7 @@ test('a merge from a different head than the reviewed one is held', async () => 
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The pull request merged from a newer head than the one that was reviewed.
@@ -788,7 +827,7 @@ test('a MERGED line for a pull request GitHub never merged does not complete the
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   // The guard admitted a merge command, but GitHub still shows the pull
   // request open: the MERGED line is the worker's claim, not a merge.
@@ -805,7 +844,7 @@ test('a trusted review pass that names no head commit blocks the card instead of
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task: reviewed, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const task = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
   assert.equal(task.status, 'BLOCKED')
   assert.match(task.blocker, /names no head commit/)
@@ -837,7 +876,7 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   assert.equal(running.flow.spawned.stage, 'implement')
   assert.equal(typeof running.flow.spawned.workerId, 'string')
   const childId = running.assignee.split(':')[1]
-  state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nDIRECTOR-VERDICT: PASS' }] })
+  state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
   await settle()
   const advanced = await toolOf(state, 'director_task').execute({ action: 'get', id: queuedFlow.taskId })
   assert.equal(advanced.flow.stage, 'verify')
