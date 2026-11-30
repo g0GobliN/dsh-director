@@ -13,6 +13,8 @@ import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
   flowOf,
+  headShaOf,
+  mergeShaOf,
   nextStep,
   parseVerdict,
   prUrlOf,
@@ -21,6 +23,8 @@ import {
   stageBrief,
   stageSubject,
 } from './lib/flow.js'
+import { defaultPlan } from './lib/plan.js'
+import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -446,6 +450,42 @@ export function apply(ctx, config = {}) {
    * stage sends the same card back for repair, and the report's verdict line is
    * the only thing that decides it. Every step is mirrored on the board.
    */
+
+  /**
+   * Ask GitHub whether the pull request actually merged at the reported commit.
+   * The claim proves a guarded merge command ran; this proves it succeeded, so a
+   * merge that failed on a conflict or a protected branch cannot close the card.
+   */
+  async function verifyMerged(parent, pr, sha, pinned) {
+    if (!parent || !Number.isInteger(pr)) return { ok: false, reason: 'no host context names the pull request' }
+    try {
+      const outcome = await ctx.tools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: `director-merge-${randomUUID()}`,
+          name: 'bash',
+          arguments: JSON.stringify({ command: `gh pr view ${pr} --json state,mergeCommit,headRefOid` }),
+        }],
+        signal: new AbortController().signal,
+        agent: parent,
+      })
+      const first = outcome?.results?.[0]?.result
+      if (first?.isError) return { ok: false, reason: textOf(first.content) || 'gh pr view failed' }
+      const raw = first?.value ?? textOf(first?.content)
+      const payload = typeof raw === 'string' ? JSON.parse(raw) : raw
+      const oid = String(payload?.mergeCommit?.oid ?? payload?.mergeCommit ?? '')
+      if (payload?.state !== 'MERGED') return { ok: false, reason: `the pull request is ${payload?.state ?? 'unknown'}, not MERGED` }
+      const head = String(payload?.headRefOid ?? '')
+      if (pinned && head && head.toLowerCase() !== String(pinned).toLowerCase()) {
+        return { ok: false, reason: `the pull request merged from ${head}, not the reviewed ${pinned}` }
+      }
+      if (oid.toLowerCase() !== String(sha).toLowerCase()) return { ok: false, reason: `GitHub merged ${oid || 'nothing'}, the report says ${sha}` }
+      return { ok: true, oid }
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) }
+    }
+  }
+
   async function advanceFlow(task, report, parent, worker) {
     if (!task || !parent || task.flow?.enabled !== true) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
@@ -477,7 +517,14 @@ export function apply(ctx, config = {}) {
       return
     }
     const verdict = parseVerdict(report)
-    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
+    // A merge stage that failed never spent its claim, so drop it here instead
+    // of leaving the retry blocked until the claim window closes.
+    if (flow.stage === 'merge' && verdict.verdict === 'fail' && Number.isInteger(flow.allowancePr)) {
+      clearClaim(company.dir.root, flow.allowancePr)
+    }
+    // The merge stage has no verdict line: its evidence is the MERGED commit.
+    const merged = flow.stage === 'merge' ? mergeShaOf(report) : null
+    let step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted, plan: flow.plan, merged })
     const history = recorded(flow, {
       stage: flow.stage,
       verdict: verdict.verdict,
@@ -498,15 +545,99 @@ export function apply(ctx, config = {}) {
       return
     }
     if (step.action === 'merge') {
+      // A merge-stage report closes the card: the worker named the merge commit
+      // after spending the allowance, and nothing follows it.
+      if (step.complete) {
+        // A MERGED line is a claim like any other. The allowance is the proof:
+        // it only disappears when the guarded shell actually ran the merge, so
+        // a fabricated line leaves the token behind and the card stays open.
+        const mergedUrl = prUrlOf(report)
+        const mergedPr = Number.isInteger(flow.allowancePr) ? flow.allowancePr : null
+        const mergedSha = String(step.merged ?? '')
+        // The merge is proven by GitHub, not by the attempt: any merge implies
+        // the guard admitted it, and the claim only keeps two merges from
+        // racing. A report without a pull request or a full sha cannot be
+        // checked, so it is held rather than trusted.
+        if (!mergedUrl || !Number.isInteger(mergedPr) || prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: "flow: the merge stage reported MERGED without naming this card's pull request and a full merge commit, so no merge is recorded",
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
+        // The allowance is the proof this merge was reviewed: it is written by
+        // the executor for this exact pull request and head, and it only leaves
+        // the disk below, after GitHub confirms the merge. So a card cannot
+        // close on a report whose merge was never admitted.
+        if (!hasAllowance(company.dir.root, mergedPr)) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: 'flow: the merge stage reported MERGED but no allowance stands for this merge, so no merge is recorded',
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
+        // GitHub says whether the merge landed, and at which commit. The
+        // reviewed head is enforced server-side by `--match-head-commit`: gh
+        // refuses the merge if the pull request's head moved after the review,
+        // so the pinned head cannot be bypassed here.
+        const verified = await verifyMerged(parent, mergedPr, mergedSha, flow.allowanceHeadSha)
+        if (!verified.ok) {
+          // The merge ran but cannot be proven. Drop the claim so the card is
+          // not stuck behind it until the window closes.
+          clearClaim(company.dir.root, mergedPr)
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: `flow: the merge could not be verified against GitHub (${verified.reason}), so the card is not closed`,
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
+        // GitHub confirmed the merge at the reviewed head, so the allowance is
+        // spent now and a second merge cannot reuse it.
+        consumeAllowance(company.dir.root, mergedPr)
+        settle({
+          status: 'COMPLETED',
+          prUrl: mergedUrl,
+          mergeCommit: verified.oid,
+          blocker: null,
+          flow: { ...history, spawned: null },
+        })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      // Review can only pass a card that pins both its pull request and the
+      // head commit it reviewed; the allowance binds the shell to that head.
       const prUrl = prUrlOf(report) ?? task.prUrl ?? null
-      // Review can only pass a card that points at its pull request. Without one
-      // there is nothing to merge, so the card waits for a human instead of
-      // claiming completion.
-      settle(prUrl
-        ? { status: 'PR_OPEN', prUrl, blocker: null, flow: { ...history, spawned: null } }
-        : { status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
-      void syncKanban(company.getTask(task.id), parent, 'flow')
-      return
+      if (!prUrl) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      const headSha = headShaOf(report)
+      if (!headSha) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no head commit', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      if (!/^[0-9a-f]{40}$/i.test(headSha)) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the head commit it names is not a full 40-character sha', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      const allowance = allowMerge({ dir: company.dir.root, prUrl, headSha })
+      if (!allowance.ok) {
+        settle({ status: 'BLOCKED', blocker: `flow: ${allowance.reason}`, flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      // The merge stage runs through the same worker path as any other stage;
+      // its brief tells it to re-check the pinned head before merging.
+      step = { ...step, pr: prNumberOf(prUrl), prUrl, headSha }
     }
     const implementing = flow.owner ?? 'coder'
     const agent = resolve(agentForStage(step.stage, implementing)) ?? resolve(implementing)
@@ -522,9 +653,21 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
+      ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
-      flow: { ...history, stage: step.stage, round: step.round, spawned: null },
+      flow: {
+        ...history,
+        stage: step.stage,
+        round: step.round,
+        spawned: null,
+        // The card remembers which PR its allowance was written for, so the
+        // completion check can never be satisfied by another card's token.
+        ...(Number.isInteger(step.pr) ? { allowancePr: step.pr } : {}),
+        // The head the reviewer pinned, so completion can prove the pull
+        // request still pointed at the checked commit when it merged.
+        ...(typeof step.headSha === 'string' ? { allowanceHeadSha: step.headSha } : {}),
+      },
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
     // only that worker's report. Bind it from the worker that actually started,
@@ -627,7 +770,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
-        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, spawned: { stage: 'implement', round: 1 } } } : {}),
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: defaultPlan(), planErrors: [], spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,
@@ -916,48 +1059,25 @@ export function apply(ctx, config = {}) {
   })
 
   // Shell-level policy: the company owns the merge gate and the default branch,
-  // so a session cannot talk its way past either one with a command. Merging is
-  // reserved for the session root (its CEO); a specialist agent cannot merge,
-  // and no session may push straight to the default branch.
+  // so a session cannot talk its way past either one with a command. A merge
+  // needs the single-use allowance the executor wrote for that exact pull
+  // request, and no session may push straight to the default branch.
   const SHELL_TOOLS = new Set(['bash', 'shell', 'terminal', 'run_terminal_cmd'])
-
-  function isSessionRoot(agent) {
-    if (!agent) return false
-    if (!subagents?.rootOf) return 'unavailable'
-    try {
-      const root = subagents.rootOf(agent)
-      if (root === agent) return true
-      // A provider may hand back an equivalent object rather than the same one.
-      if (root?.id && agent?.id) return root.id === agent.id
-      return false
-    } catch {
-      return 'unavailable'
-    }
-  }
 
   ctx.tools.guard(exec => {
     if (!SHELL_TOOLS.has(exec.name)) return undefined
     const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
     if (!command) return undefined
     if (/\bgh\s+pr\s+merge\b/.test(command)) {
-      const root = isSessionRoot(exec.agent)
-      if (root === 'unavailable') {
-        return {
-          reason: 'Director cannot prove which session is the CEO here (the subagent service is unavailable), so it refuses the merge.',
-          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
-        }
-      }
-      if (!root) {
-        return {
-          reason: 'Only the session CEO may merge a pull request. Finish the work, report to the CEO and let it run the merge gate.',
-          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
-        }
-      }
       if (company.config.mergePolicy === 'never') {
         return {
           reason: 'Director merge policy is "never": this company does not merge pull requests automatically or on request.',
           info: { code: 'DIRECTOR_MERGE_POLICY' },
         }
+      }
+      const taken = claimAllowance({ dir: company.dir.root, command })
+      if (!taken.ok) {
+        return { reason: taken.reason, info: { code: 'DIRECTOR_MERGE_ALLOWANCE' } }
       }
     }
     if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !company.config.allowDirectPush) {

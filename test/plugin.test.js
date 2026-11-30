@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
+import { allowMerge, claimAllowance, claimFile } from '../lib/release.js'
 
 const homes = []
 after(() => {
@@ -43,13 +44,26 @@ function harness(options = {}) {
       async execute({ calls }) {
         const parsed = calls.map(call => ({ call, args: argsOf(call) }))
         state.executed.push(...parsed.map(item => ({ name: item.call.name, args: item.args })))
+        state.merges = state.merges ?? []
         return {
-          results: parsed.map(({ call, args }) => ({
-            callId: call.id,
-            result: failTools.has(call.name)
-              ? { isError: true, content: [{ type: 'text', text: `${call.name} is unavailable` }] }
-              : { isError: false, value: respond(call.name, args, state.kanban), content: [] },
-          })),
+          results: parsed.map(({ call, args }) => {
+            // The merge verifier asks the host to run `gh pr view`; the fake
+            // answers the JSON that command prints.
+            if (call.name === 'bash') {
+              state.merges ??= []
+              state.merges.push(args.command)
+              return {
+                callId: call.id,
+                result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', headRefOid: 'ab'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
+              }
+            }
+            return {
+              callId: call.id,
+              result: failTools.has(call.name)
+                ? { isError: true, content: [{ type: 'text', text: `${call.name} is unavailable` }] }
+                : { isError: false, value: respond(call.name, args, state.kanban), content: [] },
+            }
+          }),
         }
       },
       guard(guard) {
@@ -183,21 +197,26 @@ test('the guard denies raw spawn tools while the pool is enforced', () => {
   assert.equal(state.guard({ name: 'director_spawn' }), undefined)
 })
 
-test('only the session root may merge, and never under a "never" policy', async () => {
-  const { state } = harness()
-  const root = sessionAgent('session-root')
-  const worker = { ...sessionAgent('session-root'), id: 'agent-specialist', root }
-  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }
+test('a merge needs the single-use allowance the executor wrote, and never runs under a "never" policy', async () => {
+  const { state, home } = harness()
+  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab' } }
 
-  const specialist = state.guard({ ...merge, agent: worker })
-  assert.equal(specialist.info.code, 'DIRECTOR_MERGE_AUTHORITY')
-  assert.match(specialist.reason, /session CEO/)
+  const denied = state.guard(merge)
+  assert.equal(denied.info.code, 'DIRECTOR_MERGE_ALLOWANCE')
+  assert.match(denied.reason, /no merge allowance for PR 42/)
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
 
-  assert.equal(state.guard({ ...merge, agent: root }), undefined)
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' }, agent: root }), undefined)
+  const written = allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
+  assert.equal(written.ok, true)
+  // Without the pin the guard refuses even with a valid token on disk.
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
+  assert.equal(state.guard(merge), undefined)
+  // The allowance is spent by the merge it was written for.
+  assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
 
+  allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
   await toolOf(state, 'director_config').execute({ action: 'set', patch: { mergePolicy: 'never' } }, {})
-  assert.equal(state.guard({ ...merge, agent: root }).info.code, 'DIRECTOR_MERGE_POLICY')
+  assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_POLICY')
 })
 
 test('the shell guard refuses a direct push to the default branch', async () => {
@@ -290,9 +309,15 @@ test('spawn fills the pool, queues the overflow and resumes on release', async (
   assert.equal(status.company.queued, 1)
 
   // A finished worker frees its slot and the queued task starts automatically.
+  // Poll the company state instead of sleeping a fixed 10 ms: the drain is
+  // asynchronous, and a fixed sleep is what made this test flaky on a loaded
+  // runner.
   state.handlers.get('subagent/end')({ id: first.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'done: files changed a.js' }] })
-  await new Promise(resolve => setTimeout(resolve, 10))
-  const after = await toolOf(state, 'director_status').execute({})
+  let after = await toolOf(state, 'director_status').execute({})
+  for (let attempt = 0; attempt < 100 && after.company.queued !== 0; attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    after = await toolOf(state, 'director_status').execute({})
+  }
   assert.equal(after.company.queued, 0)
   assert.equal(after.company.review + after.company.running, 3)
 })
@@ -491,7 +516,7 @@ test('the state route carries kanban and improvement sections', async () => {
   assert.deepEqual(payload.improvements, [])
 })
 
-test('a flow card walks implement, verify, repair, review and in PR without a CEO turn', async () => {
+test('a flow card walks implement, verify, repair, review and the merge stage without a CEO turn', async () => {
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-flow')
@@ -499,7 +524,9 @@ test('a flow card walks implement, verify, repair, review and in PR without a CE
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, exec)
   assert.equal(started.queued, false)
 
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -528,11 +555,161 @@ test('a flow card walks implement, verify, repair, review and in PR without a CE
   task = await taskNow()
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  task = await taskNow()
-  assert.equal(task.status, 'PR_OPEN')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  assert.equal(task.flow.stage, 'merge')
+  assert.match(task.assignee, /^coder/)
   assert.equal(task.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
+})
+
+// advanceFlow writes the merge allowance and saves the task, so a hop is not
+// synchronous. Poll the observed task instead of sleeping a fixed time; a fixed
+// sleep is what made these tests flaky on a loaded runner.
+async function waitFor(taskNow, predicate, label) {
+  let task = await taskNow()
+  for (let attempt = 0; attempt < 100 && !predicate(task); attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    task = await taskNow()
+  }
+  assert.ok(predicate(task), `timed out waiting for ${label}; saw stage ${task.flow?.stage} status ${task.status}`)
+  return task
+}
+
+// A stage is only reportable once advanceFlow has bound the worker that runs
+// it: the spawned binding is what admits the next report, so poll for both.
+const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.stage === name
+
+// Walk a flow card from spawn to a trusted review PASS, then hand back the task
+// as the review stage left it. Shared by the merge tests below.
+async function walkToReview(state, started) {
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  return { task, taskNow, report, checkerOf }
+}
+
+test('a trusted review pass pins the head, the merge stage spends the allowance, and the card completes with the merge commit', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-merge')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+  assert.equal(task.flow.stage, 'review')
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  assert.equal(mergeStage.flow.stage, 'merge')
+  assert.equal(mergeStage.status, 'RUNNING')
+  assert.equal(mergeStage.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
+  // The brief pins the reviewed head and only then names the merge command.
+  assert.match(mergeStage.brief, /gh pr view 99 --json headRefOid/)
+  assert.match(mergeStage.brief, /abababababababababababababababababababab/)
+  assert.match(mergeStage.brief, /gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab/)
+  assert.match(mergeStage.brief, /MERGED <merge-commit-sha>/)
+
+  // The shell spends the allowance exactly as the guard would; the MERGED line
+  // alone would leave the token on disk and the card open.
+  const spent = claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  assert.equal(spent.ok, true)
+  report(mergeStage.assignee.split(':')[1], 'Head verified.\nhttps://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const done = await waitFor(taskNow, now => now.status === 'COMPLETED', 'the completed card')
+  assert.equal(done.status, 'COMPLETED')
+  assert.equal(done.mergeCommit, 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  assert.equal(done.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
+})
+
+test('a merge the remote never recorded is held, not completed', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-unmerged')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  // The command was admitted (the claim exists) but GitHub still shows it open.
+  state.gh = { state: 'OPEN', mergeCommit: null }
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const held = await waitFor(taskNow, now => /could not be verified against GitHub/.test(now.blocker ?? ''), 'the held card')
+  assert.match(held.blocker, /\(the pull request is OPEN, not MERGED\)/)
+  assert.equal(held.mergeCommit ?? null, null)
+  // The claim is dropped, so the merge can be attempted again straight away.
+  assert.equal(existsSync(claimFile(home, 99)), false)
+})
+
+test('a merge reported at another commit than GitHub recorded is held', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-wrong-sha')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  state.gh = { state: 'MERGED', mergeCommit: { oid: 'ef'.repeat(20) } }
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const held = await waitFor(taskNow, now => /GitHub merged efef/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.mergeCommit ?? null, null)
+})
+
+test('a merge from a different head than the reviewed one is held', async () => {
+  const { state, home } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-moved-head')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  // The pull request merged from a newer head than the one that was reviewed.
+  state.gh = { state: 'MERGED', headRefOid: 'ef'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const held = await waitFor(taskNow, now => /merged from efef/.test(now.blocker ?? ''), 'the held card')
+  assert.match(held.blocker, /not the reviewed abab/)
+  assert.equal(held.mergeCommit ?? null, null)
+})
+
+test('a MERGED line for a pull request GitHub never merged does not complete the card', async () => {
+  const { state, home } = harness()
+  state.gh = { state: 'OPEN', mergeCommit: null }
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-fake-merge')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  // The guard admitted a merge command, but GitHub still shows the pull
+  // request open: the MERGED line is the worker's claim, not a merge.
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  const held = await waitFor(taskNow, now => /could not be verified/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.mergeCommit ?? null, null)
+})
+
+test('a trusted review pass that names no head commit blocks the card instead of merging', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-no-head')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const { task: reviewed, taskNow, report, checkerOf } = await walkToReview(state, started)
+
+  report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const task = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
+  assert.equal(task.status, 'BLOCKED')
+  assert.match(task.blocker, /names no head commit/)
+  assert.equal(task.mergeCommit, null)
 })
 
 test('a queued flow card binds the worker that finally runs it', async () => {
@@ -546,7 +723,9 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true }, exec)
   assert.equal(queuedFlow.queued, true)
 
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   state.handlers.get('subagent/end')({ id: blockerA.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'one done' }] })
   await settle()
 
