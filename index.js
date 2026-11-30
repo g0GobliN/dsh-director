@@ -471,17 +471,6 @@ export function apply(ctx, config = {}) {
   }
 
   /**
-   * One card walks the company flow: implement -> verify -> review. A failing
-   * stage sends the same card back for repair, and the report's verdict line is
-   * the only thing that decides it. Every step is mirrored on the board.
-   */
-
-  /**
-   * Ask GitHub whether the pull request actually merged at the reported commit.
-   * The claim proves a guarded merge command ran; this proves it succeeded, so a
-   * merge that failed on a conflict or a protected branch cannot close the card.
-   */
-  /**
    * Whether the pull request carries a comment at all. The record on the card is
    * the normal path; this is the retroactive one for a comment posted outside a
    * report, so a card is never blocked on a fact GitHub can answer.
@@ -503,6 +492,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * Ask GitHub whether the pull request actually merged at the reported commit.
+   * The claim proves a guarded merge command ran; this proves it succeeded, so a
+   * merge that failed on a conflict or a protected branch cannot close the card.
+   */
   async function verifyMerged(parent, pr, sha, pinned) {
     if (!parent || !Number.isInteger(pr)) return { ok: false, reason: 'no host context names the pull request' }
     try {
@@ -533,6 +527,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /**
+   * One card walks the company flow: implement -> verify -> review. A failing
+   * stage sends the same card back for repair, and the report's verdict line is
+   * the only thing that decides it. Every step is mirrored on the board.
+   */
   async function advanceFlow(task, report, parent, worker) {
     if (!task || !parent || task.flow?.enabled !== true) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
