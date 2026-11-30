@@ -539,12 +539,28 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   assert.equal(task.flow.stage, 'review')
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD abc1234def\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  task = await taskNow()
+  task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(task.flow.stage, 'merge')
   assert.match(task.assignee, /^coder/)
   assert.equal(task.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
 })
+
+// advanceFlow writes the merge allowance and saves the task, so a hop is not
+// synchronous. Poll the observed task instead of sleeping a fixed time; a fixed
+// sleep is what made these tests flaky on a loaded runner.
+async function waitFor(taskNow, predicate, label) {
+  let task = await taskNow()
+  for (let attempt = 0; attempt < 100 && !predicate(task); attempt += 1) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+    task = await taskNow()
+  }
+  assert.ok(predicate(task), `timed out waiting for ${label}; saw stage ${task.flow?.stage} status ${task.status}`)
+  return task
+}
+
+// A stage is only reportable once advanceFlow has bound the worker that runs
+// it: the spawned binding is what admits the next report, so poll for both.
+const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.stage === name
 
 // Walk a flow card from spawn to a trusted review PASS, then hand back the task
 // as the review stage left it. Shared by the merge tests below.
@@ -555,12 +571,10 @@ async function walkToReview(state, started) {
   const checkerOf = task => task.assignee.split(':')[1]
 
   report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  let task = await taskNow()
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
   report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  task = await taskNow()
-  return { task, taskNow, report, checkerOf, settle }
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  return { task, taskNow, report, checkerOf }
 }
 
 test('a trusted review pass pins the head, the merge stage spends the allowance, and the card completes with the merge commit', async () => {
@@ -568,12 +582,11 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-merge')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
-  const { task, taskNow, report, checkerOf, settle } = await walkToReview(state, started)
+  const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
   assert.equal(task.flow.stage, 'review')
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD abc1234def\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  const mergeStage = await taskNow()
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.status, 'RUNNING')
   assert.equal(mergeStage.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
@@ -584,8 +597,7 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   assert.match(mergeStage.brief, /MERGED <merge-commit-sha>/)
 
   report(mergeStage.assignee.split(':')[1], 'Head verified.\nMERGED f00dfeedcafe')
-  await settle()
-  const done = await taskNow()
+  const done = await waitFor(taskNow, now => now.status === 'COMPLETED', 'the completed card')
   assert.equal(done.status, 'COMPLETED')
   assert.equal(done.mergeCommit, 'f00dfeedcafe')
   assert.equal(done.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
@@ -596,11 +608,10 @@ test('a trusted review pass that names no head commit blocks the card instead of
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-no-head')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
-  const { taskNow, report, checkerOf, settle } = await walkToReview(state, started)
+  const { taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
-  await settle()
-  const task = await taskNow()
+  const task = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
   assert.equal(task.status, 'BLOCKED')
   assert.match(task.blocker, /names no head commit/)
   assert.equal(task.mergeCommit, null)
