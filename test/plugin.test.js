@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
+import { createCompany, writeJson } from '../lib/core.js'
 import { allowMerge, claimAllowance, claimFile } from '../lib/release.js'
 
 const homes = []
@@ -20,6 +21,16 @@ after(() => {
 function harness(options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'director-plugin-'))
   homes.push(home)
+  // A worker reports against its own workspace. With no cwd the goal recorder
+  // falls back to process.cwd() and appends to the repository's real goal file;
+  // a test must never write into the working tree (issue #32).
+  const workspace = mkdtempSync(join(tmpdir(), 'director-workspace-'))
+  homes.push(workspace)
+  // Materialize the roster first, then pin every fake agent to that workspace:
+  // agent records are loaded verbatim, so the cwd must be on disk before apply.
+  for (const agent of createCompany({ home }).listAgents()) {
+    writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
+  }
   // Tools named here answer with a host-level error, the way a broken bridge does.
   const failTools = new Set(options.failTools ?? [])
   const state = {
@@ -115,7 +126,7 @@ function harness(options = {}) {
     },
   }
   apply(ctx, { home, ...options })
-  return { ctx, state, home }
+  return { ctx, state, home, workspace }
 }
 
 const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
@@ -283,6 +294,19 @@ test('a worker inherits the session route unless the owner names a model', async
   const chosen = state.activations.at(-1).agentOptions
   assert.equal(chosen.provider, 'deepseek')
   assert.equal(chosen.model, 'deepseek-v4.1-flash')
+})
+
+test('a spawned task records its goal line under the worker workspace, not the repository', async () => {
+  const { state, workspace } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const root = sessionAgent('session-goal-root')
+  const started = await spawn.execute({ agent: 'coder', task: 'Keep the tree clean.', subject: 'Tree clean' }, { agent: root, signal: new AbortController().signal })
+  assert.equal(started.queued, false)
+  // The fake agent's cwd is the harness workspace, so the goal recorder must
+  // create its file there instead of falling back to process.cwd() (issue #32).
+  const goal = join(workspace, 'goal.md')
+  assert.equal(existsSync(goal), true, 'the goal file belongs to the agent workspace')
+  assert.match(readFileSync(goal, 'utf8'), /- \d{4}-\d{2}-\d{2} · task_\w+ — Tree clean: Keep the tree clean\./)
 })
 
 test('explicit worker models honour free-only mode', async () => {
