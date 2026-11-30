@@ -109,6 +109,18 @@ test('a custom plan drives the chain instead of the built-in stage ids', () => {
   assert.deepEqual(nextStep({ stage: 'check', verdict: 'pass', trusted: true, plan }), { action: 'merge', stage: 'merge', round: 1 })
 })
 
+test('a plan without a merge stage blocks instead of merging', () => {
+  const plan = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
+      { id: 'check', role: 'qa', gate: 'verdict', runsAfterFailure: false },
+    ],
+  }
+  const step = nextStep({ stage: 'check', verdict: 'pass', trusted: true, plan })
+  assert.equal(step.action, 'blocked')
+  assert.match(step.reason, /no merge stage/)
+})
+
 test('an invalid plan falls back to the default plan and records why', () => {
   const flow = flowOf({ flow: { stage: 'verify', round: 2, plan: { stages: [{ id: 'Verify', role: 'qa', gate: 'verdict' }] } } })
   assert.deepEqual(flow.plan, defaultPlan())

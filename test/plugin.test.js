@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
-import { allowMerge, takeAllowance } from '../lib/release.js'
+import { allowMerge, claimAllowance } from '../lib/release.js'
 
 const homes = []
 after(() => {
@@ -186,14 +186,14 @@ test('the guard denies raw spawn tools while the pool is enforced', () => {
 
 test('a merge needs the single-use allowance the executor wrote, and never runs under a "never" policy', async () => {
   const { state, home } = harness()
-  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash --match-head-commit abc1234def' } }
+  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab' } }
 
   const denied = state.guard(merge)
   assert.equal(denied.info.code, 'DIRECTOR_MERGE_ALLOWANCE')
   assert.match(denied.reason, /no merge allowance for PR 42/)
   assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
 
-  const written = allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abc1234def' })
+  const written = allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
   assert.equal(written.ok, true)
   // Without the pin the guard refuses even with a valid token on disk.
   assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
@@ -201,7 +201,7 @@ test('a merge needs the single-use allowance the executor wrote, and never runs 
   // The allowance is spent by the merge it was written for.
   assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
 
-  allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abc1234def' })
+  allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
   await toolOf(state, 'director_config').execute({ action: 'set', patch: { mergePolicy: 'never' } }, {})
   assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_POLICY')
 })
@@ -540,7 +540,7 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   task = await taskNow()
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abc1234def\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(task.flow.stage, 'merge')
   assert.match(task.assignee, /^coder/)
@@ -587,25 +587,25 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abc1234def\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.status, 'RUNNING')
   assert.equal(mergeStage.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
   // The brief pins the reviewed head and only then names the merge command.
   assert.match(mergeStage.brief, /gh pr view 99 --json headRefOid/)
-  assert.match(mergeStage.brief, /abc1234def/)
-  assert.match(mergeStage.brief, /gh pr merge 99 --squash --delete-branch --match-head-commit abc1234def/)
+  assert.match(mergeStage.brief, /abababababababababababababababababababab/)
+  assert.match(mergeStage.brief, /gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab/)
   assert.match(mergeStage.brief, /MERGED <merge-commit-sha>/)
 
   // The shell spends the allowance exactly as the guard would; the MERGED line
   // alone would leave the token on disk and the card open.
-  const spent = takeAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abc1234def' })
+  const spent = claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   assert.equal(spent.ok, true)
-  report(mergeStage.assignee.split(':')[1], 'Head verified.\nMERGED f00dfeedcafe')
+  report(mergeStage.assignee.split(':')[1], 'Head verified.\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const done = await waitFor(taskNow, now => now.status === 'COMPLETED', 'the completed card')
   assert.equal(done.status, 'COMPLETED')
-  assert.equal(done.mergeCommit, 'f00dfeedcafe')
+  assert.equal(done.mergeCommit, 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   assert.equal(done.prUrl, 'https://github.com/g0GobliN/dsh-director/pull/99')
 })
 
@@ -616,12 +616,12 @@ test('a MERGED line without a spent allowance does not complete the card', async
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abc1234def\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   // No shell ran, so the token is still on disk: the claim is not evidence.
-  report(mergeStage.assignee.split(':')[1], 'MERGED f00dfeedcafe')
+  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => now.status === 'REVIEW_REQUIRED', 'the held card')
-  assert.match(held.blocker, /allowance was never spent/)
+  assert.match(held.blocker, /no guarded merge claimed this card allowance/)
   assert.equal(held.mergeCommit ?? null, null)
 })
 

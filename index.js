@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, hasAllowance, prNumberOf, takeAllowance } from './lib/release.js'
+import { allowMerge, claimAllowance, hasClaim, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -511,11 +511,15 @@ export function apply(ctx, config = {}) {
         // it only disappears when the guarded shell actually ran the merge, so
         // a fabricated line leaves the token behind and the card stays open.
         const mergedUrl = prUrlOf(report) ?? task.prUrl ?? null
-        const mergedPr = prNumberOf(mergedUrl)
-        if (hasAllowance(company.dir.root, mergedPr)) {
+        const mergedPr = Number.isInteger(flow.allowancePr) ? flow.allowancePr : prNumberOf(mergedUrl)
+        const mergedSha = String(step.merged ?? '')
+        // Two independent facts: the guarded shell claimed this card's
+        // allowance, and the reported merge commit is a full sha. A fabricated
+        // line leaves no claim behind.
+        if (!hasClaim(company.dir.root, mergedPr) || prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: 'flow: the merge stage reported MERGED but the merge allowance was never spent, so no merge is recorded',
+            blocker: 'flow: the merge stage reported MERGED but no guarded merge claimed this card allowance, so no merge is recorded',
             flow: { ...history, spawned: null },
           })
           void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -542,6 +546,11 @@ export function apply(ctx, config = {}) {
       const headSha = headShaOf(report)
       if (!headSha) {
         settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no head commit', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      if (!/^[0-9a-f]{40}$/i.test(headSha)) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the head commit it names is not a full 40-character sha', flow: { ...history, spawned: null } })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -572,7 +581,15 @@ export function apply(ctx, config = {}) {
       ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
-      flow: { ...history, stage: step.stage, round: step.round, spawned: null },
+      flow: {
+        ...history,
+        stage: step.stage,
+        round: step.round,
+        spawned: null,
+        // The card remembers which PR its allowance was written for, so the
+        // completion check can never be satisfied by another card's token.
+        ...(Number.isInteger(step.pr) ? { allowancePr: step.pr } : {}),
+      },
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
     // only that worker's report. Bind it from the worker that actually started,
@@ -980,7 +997,7 @@ export function apply(ctx, config = {}) {
           info: { code: 'DIRECTOR_MERGE_POLICY' },
         }
       }
-      const taken = takeAllowance({ dir: company.dir.root, command })
+      const taken = claimAllowance({ dir: company.dir.root, command })
       if (!taken.ok) {
         return { reason: taken.reason, info: { code: 'DIRECTOR_MERGE_ALLOWANCE' } }
       }
