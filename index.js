@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, claimAllowance, hasClaim, prNumberOf } from './lib/release.js'
+import { allowMerge, claimAllowance, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -545,13 +545,14 @@ export function apply(ctx, config = {}) {
         const mergedUrl = prUrlOf(report) ?? task.prUrl ?? null
         const mergedPr = Number.isInteger(flow.allowancePr) ? flow.allowancePr : prNumberOf(mergedUrl)
         const mergedSha = String(step.merged ?? '')
-        // Two independent facts: the guarded shell claimed this card's
-        // allowance, and the reported merge commit is a full sha. A fabricated
-        // line leaves no claim behind.
-        if (!hasClaim(company.dir.root, mergedPr) || prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
+        // The merge is proven by GitHub, not by the attempt: any merge implies
+        // the guard admitted it, and the claim only keeps two merges from
+        // racing. A report without a pull request or a full sha cannot be
+        // checked, so it is held rather than trusted.
+        if (prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
           settle({
             status: 'REVIEW_REQUIRED',
-            blocker: 'flow: the merge stage reported MERGED but no guarded merge claimed this card allowance, so no merge is recorded',
+            blocker: "flow: the merge stage reported MERGED without naming this card's pull request and a full merge commit, so no merge is recorded",
             flow: { ...history, spawned: null },
           })
           void syncKanban(company.getTask(task.id), parent, 'flow')

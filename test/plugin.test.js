@@ -656,8 +656,9 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   assert.equal(held.mergeCommit ?? null, null)
 })
 
-test('a MERGED line without a spent allowance does not complete the card', async () => {
+test('a MERGED line for a pull request GitHub never merged does not complete the card', async () => {
   const { state } = harness()
+  state.gh = { state: 'OPEN', mergeCommit: null }
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-fake-merge')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
@@ -665,10 +666,10 @@ test('a MERGED line without a spent allowance does not complete the card', async
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
-  // No shell ran, so the token is still on disk: the claim is not evidence.
+  // No shell ran and GitHub still shows the pull request open: the MERGED line
+  // is the worker's claim, not a merge.
   report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
-  const held = await waitFor(taskNow, now => now.status === 'REVIEW_REQUIRED', 'the held card')
-  assert.match(held.blocker, /no guarded merge claimed this card allowance/)
+  const held = await waitFor(taskNow, now => /could not be verified/.test(now.blocker ?? ''), 'the held card')
   assert.equal(held.mergeCommit ?? null, null)
 })
 
