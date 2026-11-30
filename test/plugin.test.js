@@ -104,7 +104,13 @@ function harness(options = {}) {
         state.children += 1
         const childId = `child-${state.children}`
         spec.signal?.throwIfAborted?.()
-        return { childId, name: spec.name, result: Promise.resolve({ stopReason: 'completed' }) }
+        // A host is free to answer with the child id alone; `name` is not part
+        // of the start contract, so a reply must not depend on it.
+        return {
+          childId,
+          ...(options.omitChildName ? {} : { name: spec.name }),
+          result: Promise.resolve({ stopReason: 'completed' }),
+        }
       },
     },
   }
@@ -835,4 +841,64 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   await settle()
   const advanced = await toolOf(state, 'director_task').execute({ action: 'get', id: queuedFlow.taskId })
   assert.equal(advanced.flow.stage, 'verify')
+})
+
+// --- issue #7: every tool reply must survive a JSON round-trip -------------
+
+function assertLossless(label, value) {
+  let serialised
+  let parsed
+  assert.doesNotThrow(() => { serialised = JSON.stringify(value) }, `${label} serialises`)
+  assert.equal(typeof serialised, 'string', `${label} serialises to text`)
+  assert.doesNotThrow(() => { parsed = JSON.parse(serialised) }, `${label} parses back`)
+  assert.deepEqual(parsed, value, `${label} is lossless JSON`)
+}
+
+test('director_memory write and append reply with lossless JSON (issue #7)', async () => {
+  const { state, home } = harness()
+  try {
+    const memory = toolOf(state, 'director_memory')
+    // A ceo/company entry has no id, so the reply must not carry `id: undefined`.
+    const written = await memory.execute({ action: 'write', scope: 'ceo', content: 'worker-model=inherit' })
+    assertLossless('director_memory write ceo', written)
+    assert.equal(written.id, null)
+    assert.equal(written.scope, 'ceo')
+    const appended = await memory.execute({ action: 'append', scope: 'ceo', content: 'worker-model=inherit' })
+    assertLossless('director_memory append ceo', appended)
+    const project = await memory.execute({ action: 'write', scope: 'project', id: 'alpha', content: 'note' })
+    assertLossless('director_memory write project', project)
+    assert.equal(project.id, 'alpha')
+    assert.equal(readFileSync(join(home, 'memory', 'projects', 'alpha.md'), 'utf8'), 'note')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('director_status reply stays lossless after a memory write (issue #7)', async () => {
+  const { state, home } = harness()
+  try {
+    await toolOf(state, 'director_memory').execute({ action: 'write', scope: 'ceo', content: 'worker-model=inherit' })
+    const status = await toolOf(state, 'director_status').execute({})
+    assertLossless('director_status', status)
+    // The memory/updated event used to embed `data.id === undefined`.
+    const updated = status.events.find(event => event.type === 'memory/updated')
+    assert.ok(updated, 'the memory write is recorded as an event')
+    assert.equal(updated.data.id, null)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('director_spawn reply is lossless when the host returns only the child id (issue #7)', async () => {
+  const { state, home } = harness({ omitChildName: true })
+  try {
+    const exec = { agent: sessionAgent('session-lossless'), signal: new AbortController().signal }
+    const started = await toolOf(state, 'director_spawn').execute({ agent: 'coder', task: 'Implement the endpoint.', subject: 'Endpoint' }, exec)
+    assertLossless('director_spawn', started)
+    // The host never named the child, so the reply does not invent a name.
+    assert.equal('name' in started, false)
+    assert.equal(started.childId, 'child-1')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
 })
