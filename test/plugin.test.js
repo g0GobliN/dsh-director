@@ -892,7 +892,8 @@ test('director_spawn reply is lossless when the host returns only the child id (
     const exec = { agent: sessionAgent('session-lossless'), signal: new AbortController().signal }
     const started = await toolOf(state, 'director_spawn').execute({ agent: 'coder', task: 'Implement the endpoint.', subject: 'Endpoint' }, exec)
     assertLossless('director_spawn', started)
-    assert.equal(started.name, null)
+    // The host never named the child, so the reply does not invent a name.
+    assert.equal('name' in started, false)
     assert.equal(started.childId, 'child-1')
   } finally {
     rmSync(home, { recursive: true, force: true })

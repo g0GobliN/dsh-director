@@ -619,14 +619,15 @@ test('jsonSafe projects a value onto lossless JSON (issue #7)', () => {
   }
   const safe = jsonSafe(reply)
   assert.deepEqual(JSON.parse(JSON.stringify(safe)), safe)
-  assert.equal(safe.id, null)
-  assert.equal(safe.missing, null)
+  // "no value" is omitted, not turned into a null the caller never stored.
+  assert.equal('id' in safe, false)
+  assert.equal('missing' in safe, false)
   assert.equal(safe.ratio, null)
   assert.equal(safe.limit, null)
   assert.equal(safe.when, '2026-01-02T03:04:05.000Z')
   assert.equal(safe.big, '12')
   assert.equal(safe.flag, false)
-  assert.deepEqual(safe.nested, { keep: 1, gone: null })
+  assert.deepEqual(safe.nested, { keep: 1 })
   assert.deepEqual(safe.list, [1, null, null])
   assert.deepEqual(safe.instance, { named: 'value' })
 })
