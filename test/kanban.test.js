@@ -221,3 +221,22 @@ test('an ambiguous column title is not resolved to one column', () => {
   const answer = { board: { columns: [{ id: 'c1', title: 'Todo' }, { id: 'c9', title: 'Todo' }] } }
   assert.equal(columnIdOf(answer, 'Todo'), undefined)
 })
+
+test('a pre-existing column is reused whatever its casing', async () => {
+  const { call, calls, state } = fakeBoard({
+    columns: [
+      { id: 'c1', title: 'todo' },
+      { id: 'c2', title: 'in progress' },
+      { id: 'c3', title: 'REVIEW' },
+      { id: 'c9', title: 'In PR' },
+      { id: 'c4', title: 'Done' },
+      { id: 'c5', title: 'Cancelled' },
+    ],
+  })
+  const bridge = createKanbanBridge({ call })
+  await bridge.syncTask({ id: 't9', subject: 'Case', status: 'PR_OPEN' })
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_column').length, 0, 'no duplicate column')
+  const added = calls.find(([name]) => name === 'kanban_add_card')
+  assert.equal(added[1].columnId, 'c9')
+  assert.equal(state.columns.length, 6)
+})

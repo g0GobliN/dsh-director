@@ -258,7 +258,7 @@ export function apply(ctx, config = {}) {
     const finished = worker.taskId ? company.getTask(worker.taskId) : null
     const parent = ceoBySession.get(worker.sessionId) ?? null
     if (finished) void syncKanban(finished, parent, 'report')
-    if (finished && parent) void advanceFlow(finished, report, parent)
+    if (finished && parent) void advanceFlow(finished, report, parent, worker)
     selfReview(parent, info.stopReason !== 'completed')
     queueMicrotask(() => {
       void autoPump(worker.sessionId)
@@ -367,12 +367,19 @@ export function apply(ctx, config = {}) {
    * stage sends the same card back for repair, and the report's verdict line is
    * the only thing that decides it. Every step is mirrored on the board.
    */
-  async function advanceFlow(task, report, parent) {
+  async function advanceFlow(task, report, parent, worker) {
     if (!task || !parent || task.flow?.enabled !== true) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
     const flow = flowOf(task)
+    // One report advances one stage, once. The card records the worker that was
+    // spawned for the current stage, so a repeated end event for the same worker
+    // is a duplicate to ignore rather than a second result to act on.
+    const spawned = flow.spawned
+    if (!spawned || (worker?.id && spawned.workerId && spawned.workerId !== worker.id)) return
+    const checkStage = flow.stage === 'verify' || flow.stage === 'review'
+    const trusted = checkStage && String(task.assignee ?? '').split(':')[0] === agentForStage(flow.stage)
     const verdict = parseVerdict(report)
-    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds })
+    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
     const history = recorded(flow, {
       stage: flow.stage,
       verdict: verdict.verdict,
@@ -394,7 +401,12 @@ export function apply(ctx, config = {}) {
     }
     if (step.action === 'merge') {
       const prUrl = prUrlOf(report) ?? task.prUrl ?? null
-      settle(prUrl ? { status: 'PR_OPEN', prUrl, blocker: null } : { status: 'COMPLETED', blocker: null })
+      // Review can only pass a card that points at its pull request. Without one
+      // there is nothing to merge, so the card waits for a human instead of
+      // claiming completion.
+      settle(prUrl
+        ? { status: 'PR_OPEN', prUrl, blocker: null, flow: { ...history, spawned: null } }
+        : { status: 'REVIEW_REQUIRED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
@@ -411,11 +423,16 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
-      flow: { ...history, stage: step.stage, round: step.round },
+      flow: { ...history, stage: step.stage, round: step.round, spawned: { stage: step.stage, round: step.round } },
     })
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
-      if (started.queued) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+      if (started.queued) {
+        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+      } else if (started?.worker?.id) {
+        const current = company.getTask(task.id)
+        company.updateTask(task.id, { flow: { ...flowOf(current), spawned: { stage: step.stage, round: step.round, workerId: started.worker.id } } }, 'controller')
+      }
     } catch (error) {
       company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
     }
@@ -499,7 +516,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
-        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3 } } : {}),
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,

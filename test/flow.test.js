@@ -9,6 +9,7 @@ import {
   recorded,
   stageBrief,
   stageSubject,
+  STAGES,
 } from '../lib/flow.js'
 
 const PASS = 'Did the work.\n\nDIRECTOR-VERDICT: PASS'
@@ -44,8 +45,19 @@ test('a failure with no findings is reported as such', () => {
 
 test('implementation advances to verification, verification to review, review to merge', () => {
   assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 1 })
-  assert.deepEqual(nextStep({ stage: 'verify', verdict: 'pass', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'review', round: 1 })
-  assert.deepEqual(nextStep({ stage: 'review', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'merge', stage: 'review', round: 2 })
+  assert.deepEqual(nextStep({ stage: 'verify', verdict: 'pass', round: 1, maxRounds: 3, trusted: true }), { action: 'spawn', stage: 'review', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'review', verdict: 'pass', round: 2, maxRounds: 3, trusted: true }), { action: 'merge', stage: 'review', round: 2 })
+})
+
+test('a pass from the implementing side is checked, never merged', () => {
+  const step = nextStep({ stage: 'review', verdict: 'pass', round: 1, maxRounds: 3, trusted: false })
+  assert.equal(step.action, 'spawn')
+  assert.equal(step.stage, 'verify')
+  assert.match(step.reason, /implementing side/)
+})
+
+test('a repair pass re-verifies instead of merging', () => {
+  assert.deepEqual(nextStep({ stage: 'repair', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 2 })
 })
 
 test('a failing stage goes back to repair and counts the round', () => {
@@ -96,4 +108,19 @@ test('history keeps only the last ten entries', () => {
   for (let index = 0; index < 12; index += 1) flow = recorded(flow, { stage: 'implement', verdict: 'pass', at: String(index) })
   assert.equal(flow.history.length, 10)
   assert.equal(flow.history.at(-1).at, '11')
+})
+
+test('only the trailing verdict counts', () => {
+  const quoted = 'The contract says end with DIRECTOR-VERDICT: PASS then stop.\nWork done.\nDIRECTOR-VERDICT: FAIL'
+  assert.equal(parseVerdict(quoted).verdict, 'fail')
+  const changed = 'DIRECTOR-VERDICT: FAIL\n\nOn reflection it passes.\nDIRECTOR-VERDICT: PASS'
+  assert.equal(parseVerdict(changed).verdict, 'pass')
+  const early = 'DIRECTOR-VERDICT: PASS\nthe tests were not run'
+  assert.equal(parseVerdict(early).verdict, null)
+  assert.match(parseVerdict(early).reason, /not the end/)
+})
+
+test('repair is a stage the machine records', () => {
+  assert.ok(STAGES.includes('repair'))
+  assert.equal(flowOf({ flow: { stage: 'repair', round: 2 } }).stage, 'repair')
 })
