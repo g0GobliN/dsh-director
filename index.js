@@ -866,12 +866,6 @@ export function apply(ctx, config = {}) {
         // request still pointed at the checked commit when it merged.
         ...(typeof step.headSha === 'string' ? { allowanceHeadSha: step.headSha } : {}),
       },
-    }, {
-      // The merge stage is a request to merge, not an advance to more work.
-      decision: step.action === 'merge' ? 'merge' : 'advanced',
-      to: step.stage,
-      verdict: verdict.verdict,
-      reason: step.reason ?? null,
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
     // only that worker's report. Bind it from the worker that actually started,
@@ -881,8 +875,11 @@ export function apply(ctx, config = {}) {
       const current = company.getTask(task.id)
       company.updateTask(task.id, { flow: { ...flowOf(current), spawned } }, 'controller')
     }
+    let moved = false
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
+      // The stage is reached once a worker - or a queue slot - exists for it.
+      moved = true
       if (started.queued) {
         // No worker exists yet; the start that finally runs this card rebinds it.
         company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
@@ -890,9 +887,8 @@ export function apply(ctx, config = {}) {
         rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId })
       }
     } catch (error) {
-      // The decision to advance was already recorded; this refusal is that the
-      // next stage could not be started, so it gets its own receipt. The card
-      // stayed where it was, and the reason names the stage that failed.
+      // The next stage could not be started, so no advance happened: the card
+      // stayed where it was and records only the refusal, naming the stage.
       const blocker = `the ${step.stage} stage could not start: ${String(error?.message ?? error)}`
       company.updateTask(task.id, {
         status: 'BLOCKED',
@@ -900,6 +896,19 @@ export function apply(ctx, config = {}) {
         transitions: transition({ actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker }),
       }, 'controller')
       rebind(null)
+    }
+    // The advance receipt is written once the stage is actually reached, so a
+    // start that failed leaves the refusal as the only record. The merge stage
+    // is a request to merge, not an advance to more work.
+    if (moved) {
+      company.updateTask(task.id, {
+        transitions: transition({
+          decision: step.action === 'merge' ? 'merge' : 'advanced',
+          to: step.stage,
+          verdict: verdict.verdict,
+          reason: step.reason ?? null,
+        }),
+      }, 'controller')
     }
     void syncKanban(company.getTask(task.id), parent, 'flow')
   }

@@ -176,10 +176,14 @@ test('record appends a full entry and fills what the caller did not say', () => 
   const at = Date.parse(entry.at)
   assert.ok(at >= before - 1000 && at <= Date.now() + 1000, `at is an ISO instant, saw ${entry.at}`)
 
-  const bare = record([], {})[0]
+  const bare = record([], { decision: 'held' })[0]
   assert.deepEqual([bare.from, bare.to, bare.actor, bare.verdict, bare.decision, bare.reason], [null, null, 'controller', null, 'held', null])
 
+  // A record must name one of the decisions; a silent default (or a typo)
+  // would mislabel the card, which is what this feature exists to prevent.
+  assert.throws(() => record([], {}), /unknown decision/)
   assert.throws(() => record([], { decision: 'skipped', actor: 'someone' }), /unknown decision/)
+  assert.throws(() => record([], 'advanced'), /must be a record object/)
   assert.deepEqual([...DECISIONS], ['advanced', 'held', 'blocked', 'merge', 'completed'])
 })
 
