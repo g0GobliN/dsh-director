@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, prNumberOf, takeAllowance } from './lib/release.js'
+import { allowMerge, hasAllowance, prNumberOf, takeAllowance } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -507,9 +507,23 @@ export function apply(ctx, config = {}) {
       // A merge-stage report closes the card: the worker named the merge commit
       // after spending the allowance, and nothing follows it.
       if (step.complete) {
+        // A MERGED line is a claim like any other. The allowance is the proof:
+        // it only disappears when the guarded shell actually ran the merge, so
+        // a fabricated line leaves the token behind and the card stays open.
+        const mergedUrl = prUrlOf(report) ?? task.prUrl ?? null
+        const mergedPr = prNumberOf(mergedUrl)
+        if (hasAllowance(company.dir.root, mergedPr)) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: 'flow: the merge stage reported MERGED but the merge allowance was never spent, so no merge is recorded',
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
         settle({
           status: 'COMPLETED',
-          prUrl: prUrlOf(report) ?? task.prUrl ?? null,
+          prUrl: mergedUrl,
           mergeCommit: step.merged,
           blocker: null,
           flow: { ...history, spawned: null },

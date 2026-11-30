@@ -100,7 +100,7 @@ test('a custom plan drives the chain instead of the built-in stage ids', () => {
       { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
       { id: 'check', role: 'qa', gate: 'verdict', runsAfterFailure: false },
       { id: 'fix', role: 'coder', gate: 'report', runsAfterFailure: true },
-      { id: 'merge', role: 'coder', gate: 'report' },
+      { id: 'merge', role: 'coder', gate: 'merge' },
     ],
   }
   assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 1 })
@@ -123,7 +123,7 @@ test('a valid plan is kept as given', () => {
     stages: [
       { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
       { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false },
-      { id: 'merge', role: 'coder', gate: 'report' },
+      { id: 'merge', role: 'coder', gate: 'merge' },
     ],
   }
   const flow = flowOf({ flow: { plan } })

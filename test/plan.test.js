@@ -30,14 +30,36 @@ test('the default plan carries the stage shape and today\'s gates', () => {
   assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false })
   assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true })
   assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false })
-  assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'report' })
+  assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'merge' })
 })
 
 test('STAGE_SHAPE documents the fields, roles and gates', () => {
   assert.deepEqual(STAGE_SHAPE.fields, ['id', 'role', 'gate', 'runsAfterFailure'])
   assert.deepEqual(STAGE_SHAPE.roles, ['coder', 'qa'])
-  assert.deepEqual(STAGE_SHAPE.gates, ['report', 'verdict'])
+  assert.deepEqual(STAGE_SHAPE.gates, ['report', 'verdict', 'merge'])
   assert.ok(Object.isFrozen(STAGE_SHAPE))
+})
+
+test('the merge gate belongs to the last stage and only there', () => {
+  const early = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
+      { id: 'merge', role: 'coder', gate: 'merge' },
+      { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false },
+    ],
+  }
+  const refused = validatePlan(early)
+  assert.equal(refused.ok, false)
+  assert.match(refused.errors.join('\n'), /carries the merge gate but is not the last stage/)
+
+  const twice = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
+      { id: 'merge', role: 'coder', gate: 'merge' },
+      { id: 'land', role: 'coder', gate: 'merge' },
+    ],
+  }
+  assert.match(validatePlan(twice).errors.join('\n'), /may name one merge stage, found 2/)
 })
 
 test('a custom plan that keeps the implement stage validates', () => {
