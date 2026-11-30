@@ -34,7 +34,12 @@ function workspace() {
 
 test('the skill file ships inside the package', () => {
   assert.equal(existsSync(skillFile), true, `missing ${skillFile}`)
-  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  let pkg
+  try {
+    pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  } catch (error) {
+    assert.fail(`package.json is not readable as JSON: ${error.message}`)
+  }
   assert.equal(pkg.files.includes('skills/'), true, 'package.json files must ship skills/')
 })
 
@@ -78,7 +83,15 @@ test('the CEO prompt carries exactly one pointer and no copy of the skill body',
 })
 
 test('the pointer names the file that ships', () => {
-  const relative = POINTER.replace(/^Director skill:\s*/, '').replace(/\s+—.*$/, '')
-  assert.equal(relative, 'skills/director/SKILL.md')
-  assert.equal(existsSync(join(root, relative)), true, `the pointer names ${relative}, which must exist`)
+  const { company, dispose } = workspace()
+  try {
+    const text = ceoSection(company, 'session-1')
+    const line = text.split('\n').find(item => item.startsWith('Director skill:'))
+    assert.ok(line, 'the CEO prompt carries the pointer line')
+    const relative = line.replace(/^Director skill:\s*/, '').replace(/\s+—.*$/, '')
+    assert.equal(relative, 'skills/director/SKILL.md')
+    assert.equal(existsSync(join(root, relative)), true, `the pointer names ${relative}, which must exist`)
+  } finally {
+    dispose()
+  }
 })
