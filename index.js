@@ -339,6 +339,12 @@ export function apply(ctx, config = {}) {
       })
       company.attachChild(reservation.worker.id, started.childId)
       company.updateTask(task.id, { assignee: `${agent.id}:${started.childId}` }, 'ceo')
+      // Bind the flow stage to the worker that actually runs it, so a report is
+      // only ever consumed by the stage it was spawned for.
+      const running = company.getTask(task.id)
+      if (running?.flow?.spawned) {
+        company.updateTask(task.id, { flow: { ...running.flow, spawned: { ...running.flow.spawned, workerId: reservation.worker.id } } }, 'ceo')
+      }
       company.logEvent('worker/spawned', { model: model.inherited ? 'inherit' : model.options, workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
       return { queued: false, worker: reservation.worker, childId: started.childId, name: started.name, taskId: task.id }
     } catch (error) {
@@ -375,7 +381,7 @@ export function apply(ctx, config = {}) {
     // spawned for the current stage, so a repeated end event for the same worker
     // is a duplicate to ignore rather than a second result to act on.
     const spawned = flow.spawned
-    if (!spawned || (worker?.id && spawned.workerId && spawned.workerId !== worker.id)) return
+    if (!spawned || !worker?.id || spawned.workerId !== worker.id) return
     const checkStage = flow.stage === 'verify' || flow.stage === 'review'
     const trusted = checkStage && String(task.assignee ?? '').split(':')[0] === agentForStage(flow.stage)
     const verdict = parseVerdict(report)
@@ -427,12 +433,7 @@ export function apply(ctx, config = {}) {
     })
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
-      if (started.queued) {
-        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
-      } else if (started?.worker?.id) {
-        const current = company.getTask(task.id)
-        company.updateTask(task.id, { flow: { ...flowOf(current), spawned: { stage: step.stage, round: step.round, workerId: started.worker.id } } }, 'controller')
-      }
+      if (started.queued) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
     } catch (error) {
       company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
     }
