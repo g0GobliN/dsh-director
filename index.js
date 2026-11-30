@@ -437,7 +437,10 @@ export function apply(ctx, config = {}) {
         name: agentName(agent.id),
         prompt: [{ type: 'text', text: workerPrompt(company, agent, task) }],
         parent: parentAgent,
-        signal,
+        // A caller may hand back a host signal or nothing at all; the host only
+        // accepts a real AbortSignal, so anything else is dropped rather than
+        // passed through and refused at the spawn seam.
+        ...(signal instanceof AbortSignal ? { signal } : {}),
         delivery: 'parent',
         ...(model.options === undefined ? {} : { agentOptions: model.options }),
       })
