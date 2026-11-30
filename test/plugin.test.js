@@ -848,6 +848,7 @@ test('a queued flow card binds the worker that finally runs it', async () => {
 function assertLossless(label, value) {
   let serialised
   assert.doesNotThrow(() => { serialised = JSON.stringify(value) }, `${label} serialises`)
+  assert.equal(typeof serialised, 'string', `${label} serialises to text`)
   assert.deepEqual(JSON.parse(serialised), value, `${label} is lossless JSON`)
 }
 
