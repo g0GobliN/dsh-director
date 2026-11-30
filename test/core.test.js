@@ -638,3 +638,19 @@ test('jsonSafe marks a cycle instead of recursing (issue #7)', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(safe)), safe)
   assert.equal(safe.self, '[Circular]')
 })
+
+test('a scope-level memory entry keeps its path for a missing id (issue #7)', () => {
+  const { home, company, dispose } = workspace()
+  try {
+    company.writeMemory('ceo', undefined, 'worker-model=inherit', 'ceo')
+    assert.equal(readFileSync(join(home, 'memory', 'ceo.md'), 'utf8'), 'worker-model=inherit')
+    // `null` and `undefined` select the same file, so a previous write is read.
+    company.writeMemory('project', null, 'first', 'ceo')
+    assert.equal(company.readMemory('project', undefined), 'first')
+    assert.equal(company.readMemory('project', null), 'first')
+    company.writeMemory('project', undefined, 'second', 'ceo')
+    assert.equal(company.readMemory('project'), 'second')
+  } finally {
+    dispose()
+  }
+})

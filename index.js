@@ -790,6 +790,7 @@ export function apply(ctx, config = {}) {
     // handler value once, here, so no tool can answer `undefined`, a Date or a
     // class instance again (issue #7).
     const execute = definition.execute
+    if (typeof execute !== 'function') throw new TypeError(`tool "${definition.name}" has no execute function`)
     const dispose = ctx.tools.register({
       ...definition,
       async execute(args, exec) {

@@ -846,7 +846,9 @@ test('a queued flow card binds the worker that finally runs it', async () => {
 // --- issue #7: every tool reply must survive a JSON round-trip -------------
 
 function assertLossless(label, value) {
-  assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${label} is lossless JSON`)
+  let serialised
+  assert.doesNotThrow(() => { serialised = JSON.stringify(value) }, `${label} serialises`)
+  assert.deepEqual(JSON.parse(serialised), value, `${label} is lossless JSON`)
 }
 
 test('director_memory write and append reply with lossless JSON (issue #7)', async () => {
