@@ -450,6 +450,38 @@ export function apply(ctx, config = {}) {
    * stage sends the same card back for repair, and the report's verdict line is
    * the only thing that decides it. Every step is mirrored on the board.
    */
+
+  /**
+   * Ask GitHub whether the pull request actually merged at the reported commit.
+   * The claim proves a guarded merge command ran; this proves it succeeded, so a
+   * merge that failed on a conflict or a protected branch cannot close the card.
+   */
+  async function verifyMerged(parent, pr, sha) {
+    if (!parent || !Number.isInteger(pr)) return { ok: false, reason: 'no host context names the pull request' }
+    try {
+      const outcome = await ctx.tools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: `director-merge-${randomUUID()}`,
+          name: 'bash',
+          arguments: JSON.stringify({ command: `gh pr view ${pr} --json state,mergeCommit,headRefOid` }),
+        }],
+        signal: new AbortController().signal,
+        agent: parent,
+      })
+      const first = outcome?.results?.[0]?.result
+      if (first?.isError) return { ok: false, reason: textOf(first.content) || 'gh pr view failed' }
+      const raw = first?.value ?? textOf(first?.content)
+      const payload = typeof raw === 'string' ? JSON.parse(raw) : raw
+      const oid = String(payload?.mergeCommit?.oid ?? payload?.mergeCommit ?? '')
+      if (payload?.state !== 'MERGED') return { ok: false, reason: `the pull request is ${payload?.state ?? 'unknown'}, not MERGED` }
+      if (oid.toLowerCase() !== String(sha).toLowerCase()) return { ok: false, reason: `GitHub merged ${oid || 'nothing'}, the report says ${sha}` }
+      return { ok: true, oid }
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) }
+    }
+  }
+
   async function advanceFlow(task, report, parent, worker) {
     if (!task || !parent || task.flow?.enabled !== true) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
@@ -525,10 +557,21 @@ export function apply(ctx, config = {}) {
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
+        // The claim says a guarded merge ran; GitHub says whether it landed.
+        const verified = await verifyMerged(parent, mergedPr, mergedSha)
+        if (!verified.ok) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: `flow: the merge could not be verified against GitHub (${verified.reason}), so the card is not closed`,
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
         settle({
           status: 'COMPLETED',
           prUrl: mergedUrl,
-          mergeCommit: step.merged,
+          mergeCommit: verified.oid,
           blocker: null,
           flow: { ...history, spawned: null },
         })
