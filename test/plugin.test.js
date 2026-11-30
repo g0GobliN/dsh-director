@@ -497,6 +497,10 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   const running = await toolOf(state, 'director_task').execute({ action: 'get', id: queuedFlow.taskId })
   assert.equal(running.status, 'RUNNING')
   assert.match(running.assignee, /:child-/)
+  // The start that drains the queue binds the stage claim; without it this
+  // card's report would be ignored by advanceFlow's worker-id guard.
+  assert.equal(running.flow.spawned.stage, 'implement')
+  assert.equal(typeof running.flow.spawned.workerId, 'string')
   const childId = running.assignee.split(':')[1]
   state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nDIRECTOR-VERDICT: PASS' }] })
   await settle()

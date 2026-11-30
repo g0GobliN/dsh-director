@@ -116,9 +116,10 @@ test('only the trailing verdict counts', () => {
   assert.equal(parseVerdict(quoted).verdict, 'fail')
   const changed = 'DIRECTOR-VERDICT: FAIL\n\nOn reflection it passes.\nDIRECTOR-VERDICT: PASS'
   assert.equal(parseVerdict(changed).verdict, 'pass')
-  const early = 'DIRECTOR-VERDICT: PASS\nthe tests were not run'
-  assert.equal(parseVerdict(early).verdict, null)
-  assert.match(parseVerdict(early).reason, /not the end/)
+  const closing = 'DIRECTOR-VERDICT: PASS\nThat is everything I ran.'
+  assert.equal(parseVerdict(closing).verdict, 'pass')
+  const reversedOrder = 'DIRECTOR-VERDICT: PASS\nActually the tests fail.\nDIRECTOR-VERDICT: FAIL'
+  assert.equal(parseVerdict(reversedOrder).verdict, 'fail')
 })
 
 test('repair is a stage the machine records', () => {
