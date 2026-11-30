@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, claimAllowance, prNumberOf } from './lib/release.js'
+import { allowMerge, claimAllowance, clearClaim, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -568,6 +568,9 @@ export function apply(ctx, config = {}) {
         // so the pinned head cannot be bypassed here.
         const verified = await verifyMerged(parent, mergedPr, mergedSha, flow.allowanceHeadSha)
         if (!verified.ok) {
+          // The merge ran but cannot be proven. Drop the claim so the card is
+          // not stuck behind it until the window closes.
+          clearClaim(company.dir.root, mergedPr)
           settle({
             status: 'REVIEW_REQUIRED',
             blocker: `flow: the merge could not be verified against GitHub (${verified.reason}), so the card is not closed`,

@@ -154,7 +154,7 @@ test('an allowance older than the window is refused and dropped', () => {
     const later = () => BASE + ALLOWANCE_TTL_MS + 1
     const taken = checkAllowance({ dir, command: MERGE, now: later })
     assert.equal(taken.ok, false)
-    assert.match(taken.reason, /older than 60 minutes/)
+    assert.match(taken.reason, /older than 15 minutes/)
     assert.equal(existsSync(written.file), false)
   } finally {
     done()

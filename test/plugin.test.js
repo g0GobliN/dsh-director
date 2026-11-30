@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
-import { allowMerge, claimAllowance } from '../lib/release.js'
+import { allowMerge, claimAllowance, claimFile } from '../lib/release.js'
 
 const homes = []
 after(() => {
@@ -638,6 +638,8 @@ test('a merge the remote never recorded is held, not completed', async () => {
   const held = await waitFor(taskNow, now => /could not be verified against GitHub/.test(now.blocker ?? ''), 'the held card')
   assert.match(held.blocker, /\(the pull request is OPEN, not MERGED\)/)
   assert.equal(held.mergeCommit ?? null, null)
+  // The claim is dropped, so the merge can be attempted again straight away.
+  assert.equal(existsSync(claimFile(home, 99)), false)
 })
 
 test('a merge reported at another commit than GitHub recorded is held', async () => {
