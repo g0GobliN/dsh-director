@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
-import { createCompany } from '../lib/core.js'
+import { createCompany, readJson } from '../lib/core.js'
 import { ceoSection } from '../lib/prompt.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -34,12 +34,8 @@ function workspace() {
 
 test('the skill file ships inside the package', () => {
   assert.equal(existsSync(skillFile), true, `missing ${skillFile}`)
-  let pkg
-  try {
-    pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
-  } catch (error) {
-    assert.fail(`package.json is not readable as JSON: ${error.message}`)
-  }
+  const pkg = readJson(join(root, 'package.json'), null)
+  assert.ok(pkg, 'package.json is readable as JSON')
   assert.equal(pkg.files.includes('skills/'), true, 'package.json files must ship skills/')
 })
 
