@@ -1128,7 +1128,7 @@ export function apply(ctx, config = {}) {
 
   disposers.push(tool({
     name: 'director_task',
-    description: 'Manage the task board: create, update, list or inspect tasks. Use statuses PENDING/QUEUED/ASSIGNED/RUNNING/BLOCKED/REVIEW_REQUIRED/COMPLETED/FAILED/CANCELLED.',
+    description: 'Manage the task board: create, update, list or inspect tasks. Use statuses PENDING/QUEUED/ASSIGNED/RUNNING/BLOCKED/REVIEW_REQUIRED/COMPLETED/FAILED/CANCELLED. get also returns the card\'s recent stage decisions under transitions (stored records) and transitionsText (one rendered line each).',
     parameters: {
       type: 'object',
       properties: {
@@ -1158,9 +1158,11 @@ export function apply(ctx, config = {}) {
       if (args.action === 'get') {
         const task = company.getTask(args.id)
         if (!task) throw new Error(`unknown task "${args.id}"`)
-        // The operator asks "why is this card here": answer with the recent
-        // decisions as one line each, not the raw objects behind them.
-        return { ...task, transitions: latest(task.transitions, 10).map(describe) }
+        // The operator asks "why is this card here": the rendered lines answer
+        // it, while `transitions` keeps the stored records so a reply that is
+        // written back does not turn them into strings.
+        const recent = latest(task.transitions, 10)
+        return { ...task, transitions: recent, transitionsText: recent.map(describe) }
       }
       if (args.action === 'create') {
         if (!args.subject) throw new Error('create requires a subject')

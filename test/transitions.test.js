@@ -249,7 +249,7 @@ test('an advance is recorded with the worker that decided it and its verdict', a
   assert.match(entry.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
 
   // The same record is what director_task get hands the operator.
-  assert.deepEqual(task.transitions, [`${entry.at} coder: implement -> verify advanced`])
+  assert.deepEqual(task.transitionsText, [`${entry.at} coder: implement -> verify advanced`])
 })
 
 test('a hold is recorded with the executor as actor and the blocker as its reason', async () => {
@@ -272,7 +272,7 @@ test('a hold is recorded with the executor as actor and the blocker as its reaso
     [entry.from, entry.to, entry.actor, entry.verdict, entry.decision, entry.reason],
     ['implement', null, 'controller', 'pass', 'held', blocker],
   )
-  assert.match(held.transitions[0], /^.+ controller: implement -> - held \(flow: stage "implement" reported PASS without a command that ran/)
+  assert.match(held.transitionsText[0], /^.+ controller: implement -> - held \(flow: stage "implement" reported PASS without a command that ran/)
 })
 
 test('a blocked decision is recorded with the refusal, not a generic failure', async () => {
@@ -301,7 +301,7 @@ test('a blocked decision is recorded with the refusal, not a generic failure', a
   assert.equal(last.verdict, 'pass')
   // The reason is the executor's blocker, not a sentence invented for the log.
   assert.equal(last.reason, blocked.blocker)
-  assert.match(blocked.transitions.at(-1), /review -> - blocked \(flow: the review passed but no pull-request comment was recorded/)
+  assert.match(blocked.transitionsText.at(-1), /review -> - blocked \(flow: the review passed but no pull-request comment was recorded/)
 })
 
 test('the merge request and the completion are recorded as their own decisions', async () => {
@@ -337,10 +337,10 @@ test('the merge request and the completion are recorded as their own decisions',
     [last.from, last.to, last.actor, last.verdict, last.decision, last.reason],
     ['merge', null, 'coder', null, 'completed', 'merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd'],
   )
-  assert.match(done.transitions.at(-1), /merge -> - completed \(merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\)$/)
+  assert.match(done.transitionsText.at(-1), /merge -> - completed \(merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\)$/)
 })
 
-test('director_task get renders at most the last ten transitions', async () => {
+test('director_task get returns the last ten records, raw and rendered', async () => {
   const { state, home, company } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent: sessionAgent('session-transition-ten'), signal: new AbortController().signal })
@@ -358,6 +358,9 @@ test('director_task get renders at most the last ten transitions', async () => {
 
   const task = await now()
   assert.equal(task.transitions.length, 10)
-  assert.equal(task.transitions[0], describe(list.at(-10)))
-  assert.equal(task.transitions.at(-1), describe(list.at(-1)))
+  // The stored records round-trip; the lines are the same records rendered.
+  assert.deepEqual(task.transitions, list.slice(-10))
+  assert.equal(task.transitionsText.length, 10)
+  assert.equal(task.transitionsText[0], describe(list.at(-10)))
+  assert.equal(task.transitionsText.at(-1), describe(list.at(-1)))
 })
