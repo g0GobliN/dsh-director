@@ -272,7 +272,7 @@ export function apply(ctx, config = {}) {
           status: 'REVIEW_REQUIRED',
           report: report || null,
           blocker: info.stopReason === 'completed' ? null : `worker stopped: ${info.stopReason}`,
-        }, 'worker')
+        }, 'worker', worker.claimLock ?? null)
       }
     }
     company.release(worker.id, { status: info.stopReason })
@@ -388,7 +388,7 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       company.releaseClaim(task.id, claimLock)
       company.release(reservation.worker.id, { status: 'failed' })
-      company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller')
+      company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller', claimLock)
       throw error
     }
   }

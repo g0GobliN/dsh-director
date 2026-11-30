@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCompany } from '../lib/core.js'
+import { createCompany, readJson } from '../lib/core.js'
 import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
 
@@ -448,7 +448,12 @@ test('two concurrent claims on one free task: exactly one wins the exclusive loc
     // A writer that saved a task copy read before the claim cannot hand it out
     // again: the exclusive lock file is still there.
     const taskFile = join(home, 'tasks', `${task.id}.json`)
-    const stale = JSON.parse(readFileSync(taskFile, 'utf8'))
+    let stale = null
+    try {
+      stale = JSON.parse(readFileSync(taskFile, 'utf8'))
+    } catch (error) {
+      assert.fail(`the published task record is not valid JSON: ${error.message}`)
+    }
     writeFileSync(taskFile, JSON.stringify({ ...stale, claimLock: null, claimExpires: null }, null, 2))
     const third = await first.claimTask(task.id, 'lock-c')
     assert.equal(third.reason, 'claim-held')
@@ -474,6 +479,118 @@ test('an expired claim is reclaimable and the takeover is logged', async () => {
     assert.equal(other.getTask(task.id).claimLock, 'lock-b')
     assert.ok(other.listEvents(50).some(event => event.type === 'claim/expired'))
     assert.ok(other.listEvents(50).some(event => event.type === 'claim/acquired'))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a third writer that wins the takeover gap is reported and its lock stays', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Gap race', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-old'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.claimTtlMs + 1000
+    // The takeover renames the expired lock aside. Before its replacement
+    // create, a third writer claims that gap; the answer must be a fresh read
+    // naming the third writer, not a retry drawn from the takeover budget.
+    let raced = false
+    const log = company.logEvent.bind(company)
+    company.logEvent = (type, data, actor) => {
+      if (type === 'claim/expired' && data.lockId === 'lock-new' && !raced) {
+        raced = true
+        writeFileSync(lockFile, `${JSON.stringify({ lockId: 'lock-third', expires: state.ms + company.config.claimTtlMs })}\n`)
+      }
+      return log(type, data, actor)
+    }
+    const claim = await company.claimTask(task.id, 'lock-new')
+    assert.equal(raced, true)
+    assert.equal(claim.ok, false)
+    assert.equal(claim.reason, 'claim-held')
+    assert.equal(claim.heldBy, 'lock-third')
+    // The loser must not have removed the winner's lock file.
+    assert.equal(existsSync(lockFile), true)
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-third')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an exhausted takeover budget never answers claim-held without a lock file', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Budget race', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-old'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.claimTtlMs + 1000
+    // A competing writer keeps re-creating an already expired lease, so every
+    // iteration consumes the budget; after the last rename nobody does. The
+    // claim must still end with a lock file on disk, never a bare "held".
+    let expiries = 0
+    const log = company.logEvent.bind(company)
+    company.logEvent = (type, data, actor) => {
+      if (type === 'claim/expired' && data.lockId === 'lock-new' && ++expiries < 4) {
+        writeFileSync(lockFile, `${JSON.stringify({ lockId: `stale-${expiries}`, expires: state.ms - 1000 })}\n`)
+      }
+      return log(type, data, actor)
+    }
+    const claim = await company.claimTask(task.id, 'lock-new')
+    if (claim === true) {
+      assert.equal(readJson(lockFile, null)?.lockId, 'lock-new')
+    } else {
+      assert.equal(claim.reason, 'claim-held')
+      assert.equal(existsSync(lockFile), true)
+      assert.equal(readJson(lockFile, null)?.lockId, `stale-${expiries}`)
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale terminal update keeps the live holder lease', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { company } = clocked(home)
+    const task = company.addTask({ subject: 'Live lease', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-live'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    // A caller that read the card before the claim reports a terminal outcome:
+    // it does not hold the lease, so it must clear nothing.
+    company.updateTask(task.id, { status: 'COMPLETED' }, 'controller', 'lock-stale')
+    assert.equal(company.getTask(task.id).claimLock, 'lock-live')
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-live')
+    // The holder itself may still drop it.
+    assert.equal(company.releaseClaim(task.id, 'lock-live'), true)
+    assert.equal(company.getTask(task.id).claimLock, null)
+    assert.equal(existsSync(lockFile), false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('reconcile skips a worker with no lock id and never clears the newer lease', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Handover', assignee: 'coder', status: 'QUEUED' })
+    // A dead reservation admitted before the lease existed carries no lock id.
+    const dead = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(dead.worker.id, 'child-dead')
+    // A newer worker owns the card now.
+    assert.equal(await company.claimTask(task.id, 'lock-new'), true)
+    const live = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: task.id, claimLock: 'lock-new' })
+    assert.equal(live.ok, true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.staleAfterMs + 1000
+    const reconciled = company.reconcileWorkers(item => item.childId === 'child-dead' ? false : true)
+    assert.equal(reconciled.length, 1)
+    assert.equal(company.getTask(task.id).claimLock, 'lock-new')
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-new')
+    // A release without an owner id is refused, never applied to live work.
+    assert.equal(company.releaseClaim(task.id), false)
+    assert.equal(existsSync(lockFile), true)
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
