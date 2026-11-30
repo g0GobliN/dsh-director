@@ -563,7 +563,11 @@ export function apply(ctx, config = {}) {
     // the report is held, so what did run is not lost (issue #22).
     const evidence = parseEvidence(report, {
       stage: flow.stage,
-      cwd: company.dir.root,
+      round: flow.round,
+      // The worker runs in the session's workspace: the child is started without
+      // its own cwd, so it inherits the parent's. Recording the plugin's state
+      // directory here would name a workspace no command ran in.
+      cwd: goalRootOf(parent),
       workerId: worker?.id ?? null,
       at: new Date().toISOString(),
     })
@@ -613,6 +617,16 @@ export function apply(ctx, config = {}) {
     // a command that ran and exited 0 for the stage it is closing. The merge
     // stage is excluded because its own gate is the MERGED commit, not a
     // verdict; completion checks the review evidence separately below.
+    // A block the reader cannot finish is not evidence either: a PASS whose
+    // bullets are half unreadable waits for a report that says what ran.
+    if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
+      settle({
+        status: 'REVIEW_REQUIRED',
+        blocker: `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`,
+      })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
     if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
       settle({
         status: 'REVIEW_REQUIRED',
@@ -638,7 +652,7 @@ export function apply(ctx, config = {}) {
         // Done rests on the review stage's evidence, not on the MERGED sentence:
         // the last verdict gate before the merge must have recorded a command
         // that ran, otherwise the card is not closed (issue #22).
-        const reviewed = reviewEvidence(recordedEvidence, flow.plan)
+        const reviewed = reviewEvidence(recordedEvidence, flow.plan, flow.round)
         if (reviewed.length === 0) {
           settle({
             status: 'REVIEW_REQUIRED',

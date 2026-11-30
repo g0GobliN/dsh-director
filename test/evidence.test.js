@@ -3,25 +3,29 @@ import assert from 'node:assert/strict'
 import { evidenceFor, parseEvidence, passingEvidence, reviewEvidence } from '../lib/evidence.js'
 import { defaultPlan } from '../lib/plan.js'
 
-const CONTEXT = { stage: 'verify', cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' }
+const CONTEXT = { stage: 'verify', round: 2, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' }
 
 test('an evidence block parses one entry per bullet, with and without backticks', () => {
   const report = 'EVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS'
   const { entries, errors } = parseEvidence(report, CONTEXT)
   assert.deepEqual(errors, [])
   assert.deepEqual(entries, [
-    { stage: 'verify', command: 'npm test', exitCode: 0, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' },
-    { stage: 'verify', command: 'npm run check', exitCode: 0, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' },
+    { stage: 'verify', round: 2, command: 'npm test', exitCode: 0, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' },
+    { stage: 'verify', round: 2, command: 'npm run check', exitCode: 0, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' },
   ])
 })
 
 test('context fields land on each entry, and the clock has a default', () => {
-  const { entries } = parseEvidence('EVIDENCE:\n- `make test` exit 0', { stage: 'review', cwd: '/srv/checkout', workerId: 'qa:child-9' })
+  const { entries } = parseEvidence('EVIDENCE:\n- `make test` exit 0', { stage: 'review', round: 3, cwd: '/srv/checkout', workerId: 'qa:child-9' })
   assert.equal(entries.length, 1)
   assert.equal(entries[0].stage, 'review')
+  assert.equal(entries[0].round, 3)
   assert.equal(entries[0].cwd, '/srv/checkout')
   assert.equal(entries[0].workerId, 'qa:child-9')
   assert.match(entries[0].at, /^\d{4}-\d{2}-\d{2}T/)
+  // Without a round, the entry says so instead of borrowing one.
+  const bare = parseEvidence('EVIDENCE:\n- `make test` exit 0', { stage: 'review', cwd: '/srv/checkout' }).entries[0]
+  assert.equal(bare.round, null)
 })
 
 test('an exit code other than 0 is recorded but is not passing evidence', () => {
@@ -87,4 +91,18 @@ test('Done rests on the review stage: an earlier check does not stand in for it'
   // A plan with no verdict gate can never have review evidence to close on.
   const unchecked = { stages: [{ id: 'implement', role: 'coder', gate: 'report' }, { id: 'merge', role: 'coder', gate: 'merge' }] }
   assert.deepEqual(reviewEvidence(reviewed, unchecked), [])
+})
+
+test('a repair round supersedes the review evidence of the round before it', () => {
+  const plan = defaultPlan()
+  const entries = [
+    { stage: 'review', round: 1, command: 'npm run check', exitCode: 0 },
+    { stage: 'review', round: 1, command: 'pr-check 22', exitCode: 0 },
+    { stage: 'review', round: 2, command: 'npm test', exitCode: 1 },
+  ]
+  // Round 1 once passed, but the card went back for repair; only round 2 is live.
+  assert.deepEqual(reviewEvidence(entries, plan, 2), [])
+  assert.deepEqual(reviewEvidence(entries, plan, 1).map(entry => entry.command), ['npm run check', 'pr-check 22'])
+  // Without a round the reader sees the whole history, as the unit tests expect.
+  assert.equal(reviewEvidence(entries, plan).length, 2)
 })

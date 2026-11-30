@@ -590,8 +590,10 @@ const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.st
 
 test('a PASS that names the command it ran advances the card and records the evidence', async () => {
   const { state, home } = harness()
+  const workspace = join(home, 'workspace')
   const spawn = toolOf(state, 'director_spawn')
-  const agent = sessionAgent('session-evidence-pass')
+  // The CEO's workspace is where the worker runs; it is not the company home.
+  const agent = { ...sessionAgent('session-evidence-pass'), cwd: workspace }
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
@@ -599,12 +601,12 @@ test('a PASS that names the command it ran advances the card and records the evi
   assert.equal(task.flow.stage, 'verify')
   // One entry per command, each stamped with the stage that ran it, the
   // workspace it ran in, the worker and when it was reported.
-  assert.deepEqual(task.evidence.map(entry => [entry.stage, entry.command, entry.exitCode]), [
-    ['implement', 'npm test', 0],
-    ['implement', 'npm run check', 0],
+  assert.deepEqual(task.evidence.map(entry => [entry.stage, entry.round, entry.command, entry.exitCode]), [
+    ['implement', 1, 'npm test', 0],
+    ['implement', 1, 'npm run check', 0],
   ])
   for (const entry of task.evidence) {
-    assert.equal(entry.cwd, home)
+    assert.equal(entry.cwd, workspace)
     assert.equal(typeof entry.workerId, 'string')
     assert.match(entry.at, /^\d{4}-\d{2}-\d{2}T/)
   }
@@ -623,6 +625,23 @@ test('a PASS with no command that ran holds the card and names the stage', async
   assert.equal(held.status, 'REVIEW_REQUIRED')
   assert.equal(held.blocker, 'flow: stage "implement" reported PASS without a command that ran, so the card is waiting on evidence')
   assert.deepEqual(held.evidence, [])
+})
+
+test('a PASS whose evidence block cannot be read holds the card and names the line', async () => {
+  const { state, home } = harness()
+  const workspace = join(home, 'workspace')
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = { ...sessionAgent('session-evidence-malformed'), cwd: workspace }
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  // One readable bullet does not make a half-unreadable block evidence.
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm test\n\nDIRECTOR-VERDICT: PASS' }] })
+  const held = await waitFor(taskNow, now => /cannot be read/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.flow.stage, 'implement')
+  assert.equal(held.status, 'REVIEW_REQUIRED')
+  assert.equal(held.blocker, 'flow: stage "implement" reported EVIDENCE line 5, which cannot be read, so the card is waiting on evidence')
+  // The readable bullet is still recorded; only the malformed line is held back.
+  assert.deepEqual(held.evidence.map(entry => entry.command), ['npm test'])
 })
 
 // Walk a flow card from spawn to a trusted review PASS, then hand back the task
@@ -660,8 +679,10 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   assert.match(mergeStage.brief, /abababababababababababababababababababab/)
   assert.match(mergeStage.brief, /gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab/)
   assert.match(mergeStage.brief, /MERGED <merge-commit-sha>/)
-  // The review's own run is on the record before the merge gate may close.
+  // The review's own run is on the record before the merge gate may close, and
+  // it belongs to the round the merge closes rather than an earlier one.
   assert.deepEqual(mergeStage.evidence.filter(entry => entry.stage === 'review' && entry.exitCode === 0).map(entry => entry.command), ['npm test'])
+  assert.ok(mergeStage.evidence.filter(entry => entry.stage === 'review').every(entry => entry.round === mergeStage.flow.round))
 
   // The shell spends the allowance exactly as the guard would; the MERGED line
   // alone would leave the token on disk and the card open.
