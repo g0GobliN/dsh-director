@@ -650,6 +650,26 @@ test('a comment the implementer posted on the pull request carries the card to m
   assert.equal(mergeStage.flow.stage, 'merge')
 })
 
+test('a comment on another pull request does not satisfy the merge gate', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-voice-wrong')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  report(started.childId, 'Implemented.\n\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/98#issuecomment-7\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  // The card merges pull/99; the recorded comment is on pull/98, so it is not
+  // evidence that this change was ever explained.
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const blocked = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
+  assert.match(blocked.blocker, /no pull-request comment was recorded/)
+})
+
 test('a merge the remote never recorded is held, not completed', async () => {
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')

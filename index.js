@@ -379,9 +379,16 @@ export function apply(ctx, config = {}) {
   }
 
   /** A report that mentions talking on the pull request carries that URL. */
-  function prCommentOf(report) {
+  /**
+   * The pull request this report says it spoke on. A comment on another pull
+   * request is not a comment on this card's change, so it does not count.
+   */
+  function prCommentOf(report, expected = null) {
     const match = String(report ?? '').match(/^[ \t>*_`~-]*PR-COMMENT:[ \t]*(https:\/\/\S+)/im)
-    return match ? match[1] : null
+    if (!match) return null
+    const said = prNumberOf(match[1])
+    if (expected !== null && said !== expected) return null
+    return match[1]
   }
 
   async function startWorker(parentAgent, task, agent, signal, override) {
@@ -649,7 +656,9 @@ export function apply(ctx, config = {}) {
       }
       // A change that was never explained on the pull request is not ready to
       // merge: the reviewer has to hear what moved and why.
-      const said = task.prComment ?? prCommentOf(report) ?? null
+      const cardPr = prNumberOf(prUrl)
+      const said = [prCommentOf(report, cardPr), task.prComment]
+        .find(url => url && (cardPr === null || prNumberOf(url) === cardPr)) ?? null
       if (!said) {
         settle({ status: 'BLOCKED', blocker: 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer', flow: { ...history, spawned: null } })
         void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -679,7 +688,7 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
-      ...(prCommentOf(report) ? { prComment: prCommentOf(report) } : {}),
+      ...(prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : null) ? { prComment: prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : null) } : {}),
       ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
