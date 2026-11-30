@@ -7,6 +7,7 @@ import {
   nextStep,
   parseVerdict,
   recorded,
+  specialistFor,
   stageBrief,
   stageSubject,
   STAGES,
@@ -128,4 +129,38 @@ test('repair is a stage the machine records', () => {
 test('a closing code fence after the verdict does not unseat it', () => {
   assert.equal(parseVerdict('Work done.\n\n```\nDIRECTOR-VERDICT: PASS\n```').verdict, 'pass')
   assert.equal(parseVerdict('Broke it.\n\nFINDINGS:\n- a.mjs:1 wrong\n\nDIRECTOR-VERDICT: FAIL\n```').verdict, 'fail')
+})
+
+test('a verdict followed by a sentence is still the last word', () => {
+  assert.equal(parseVerdict('Ran the suite: 81 pass.\n\nDIRECTOR-VERDICT: PASS.').verdict, 'pass')
+})
+
+test('findings come from the verdict they belong to', () => {
+  const report = [
+    'Earlier quotation of another review:',
+    'FINDINGS:',
+    '- unrelated.mjs:9 stale history',
+    '',
+    'Real check:',
+    'FINDINGS:',
+    '- b.mjs:4 tests the wrong branch',
+    '',
+    'DIRECTOR-VERDICT: FAIL',
+  ].join('\n')
+  const verdict = parseVerdict(report)
+  assert.equal(verdict.verdict, 'fail')
+  assert.deepEqual(verdict.findings, ['b.mjs:4 tests the wrong branch'])
+})
+
+test('a stage finds its specialist by role, not by the role being its id', () => {
+  const roster = [
+    { id: 'ceo', role: 'Chief Orchestrator' },
+    { id: 'implementer', role: 'coder' },
+    { id: 'tester', role: 'qa' },
+  ]
+  assert.equal(specialistFor(roster, 'qa')?.id, 'tester')
+  assert.equal(specialistFor(roster, 'coder')?.id, 'implementer')
+  assert.equal(specialistFor(roster, 'qa')?.id === 'qa', false)
+  assert.equal(specialistFor([], 'qa'), null)
+  assert.equal(specialistFor(roster, 'reviewer'), null)
 })

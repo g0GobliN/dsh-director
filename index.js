@@ -17,6 +17,7 @@ import {
   parseVerdict,
   prUrlOf,
   recorded,
+  specialistFor,
   stageBrief,
   stageSubject,
 } from './lib/flow.js'
@@ -384,8 +385,11 @@ export function apply(ctx, config = {}) {
     const spawned = flow.spawned
     if (!spawned || !worker?.id || spawned.workerId !== worker.id) return
     const checkStage = flow.stage === 'verify' || flow.stage === 'review'
-    const checker = company.getAgent(agentForStage(flow.stage))?.id
-    const trusted = checkStage && Boolean(checker) && String(task.assignee ?? '').split(':')[0] === checker
+    // A specialist is registered under whatever id the owner gave it, so the
+    // role name is resolved to that agent instead of assumed to be its id.
+    const resolve = name => specialistFor(company.listAgents(), name) ?? company.getAgent(name)
+    const checker = checkStage ? resolve(agentForStage(flow.stage))?.id : null
+    const trusted = Boolean(checker) && String(task.assignee ?? '').split(':')[0] === checker
     const verdict = parseVerdict(report)
     const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
     const history = recorded(flow, {
@@ -418,8 +422,8 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
-    const implementing = flow.owner ?? String(task.assignee ?? '').split(':')[0] ?? 'coder'
-    const agent = company.getAgent(agentForStage(step.stage, implementing)) ?? company.getAgent('coder')
+    const implementing = flow.owner ?? 'coder'
+    const agent = resolve(agentForStage(step.stage, implementing)) ?? resolve(implementing)
     if (!agent) {
       settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
       return
@@ -432,7 +436,9 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
-      flow: { ...history, stage: step.stage, round: step.round, spawned: { stage: step.stage, round: step.round } },
+      // Cleared synchronously: a duplicate end event for the worker that just
+      // reported must not find a claim it can match while the next stage starts.
+      flow: { ...history, stage: step.stage, round: step.round, spawned: null },
     })
     // The stage records the worker that answers for it, and advanceFlow trusts
     // only that worker's report. Bind it from the worker that actually started,
