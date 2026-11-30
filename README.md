@@ -34,6 +34,43 @@ plugin_manager({ action: 'install_bundle', target: '<absolute path to the dsh-di
 Restart the app so the host half loads. The Company Control Center appears as
 **Settings → Director**; reload the page if the section is missing.
 
+## Skill discovery
+
+The package ships one skill at `skills/director/SKILL.md`. Installing the bundle
+links the package but does not register the skill: the host's `skill-filesystem`
+service reads project roots, the user roots under `$DSH_HOME`, and the
+directories listed in `customSkillDirs`. A package directory is never scanned
+implicitly, so the skill stays invisible to the catalog until its directory is
+listed in the profile patch:
+
+```yaml
+- id: skill-filesystem
+  name: '@deepseek-ai/dsh-skill-filesystem'
+  config:
+    customSkillDirs:
+      - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-director')), 'skills')
+```
+
+Add that one item to the `customSkillDirs` list of every existing
+`skill-filesystem` row — a profile usually has one row per agent preset — and
+keep the entries already in those lists. Do not add a second
+`skill-filesystem` row: a duplicate service definition will not load. Then
+restart the host. The expression resolves the linked package from the profile,
+so it follows the checkout instead of naming this machine.
+
+Two things make the skill available, and they are not redundant:
+
+- the CEO prompt carries one pointer line, `Director skill:
+  skills/director/SKILL.md — read it before running a card`, so a session can
+  open the file even when the catalog does not list it;
+- the `customSkillDirs` entry is what puts `director` in the skill catalog, which
+  is what lets `skill`-style discovery find it by name in any session.
+
+After installing on another machine, repeat the registration there: link the
+package in that profile, add its `skills` directory to every `customSkillDirs`
+list in the profile patch, and restart. [docs/skill-install.md](docs/skill-install.md)
+has the copy-ready block and the verification command.
+
 ## Quick start
 
 1. Open a session in the repository you want to work on.
