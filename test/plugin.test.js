@@ -524,7 +524,9 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, exec)
   assert.equal(started.queued, false)
 
-  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -580,7 +582,9 @@ const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.st
 // Walk a flow card from spawn to a trusted review PASS, then hand back the task
 // as the review stage left it. Shared by the merge tests below.
 async function walkToReview(state, started) {
-  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -615,7 +619,7 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   // alone would leave the token on disk and the card open.
   const spent = claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   assert.equal(spent.ok, true)
-  report(mergeStage.assignee.split(':')[1], 'Head verified.\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  report(mergeStage.assignee.split(':')[1], 'Head verified.\nhttps://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const done = await waitFor(taskNow, now => now.status === 'COMPLETED', 'the completed card')
   assert.equal(done.status, 'COMPLETED')
   assert.equal(done.mergeCommit, 'cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
@@ -634,7 +638,7 @@ test('a merge the remote never recorded is held, not completed', async () => {
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The command was admitted (the claim exists) but GitHub still shows it open.
   state.gh = { state: 'OPEN', mergeCommit: null }
-  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => /could not be verified against GitHub/.test(now.blocker ?? ''), 'the held card')
   assert.match(held.blocker, /\(the pull request is OPEN, not MERGED\)/)
   assert.equal(held.mergeCommit ?? null, null)
@@ -653,7 +657,7 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   state.gh = { state: 'MERGED', mergeCommit: { oid: 'ef'.repeat(20) } }
-  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => /GitHub merged efef/.test(now.blocker ?? ''), 'the held card')
   assert.equal(held.mergeCommit ?? null, null)
 })
@@ -670,14 +674,14 @@ test('a merge from a different head than the reviewed one is held', async () => 
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The pull request merged from a newer head than the one that was reviewed.
   state.gh = { state: 'MERGED', headRefOid: 'ef'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }
-  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => /merged from efef/.test(now.blocker ?? ''), 'the held card')
   assert.match(held.blocker, /not the reviewed abab/)
   assert.equal(held.mergeCommit ?? null, null)
 })
 
 test('a MERGED line for a pull request GitHub never merged does not complete the card', async () => {
-  const { state } = harness()
+  const { state, home } = harness()
   state.gh = { state: 'OPEN', mergeCommit: null }
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-fake-merge')
@@ -686,9 +690,10 @@ test('a MERGED line for a pull request GitHub never merged does not complete the
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
-  // No shell ran and GitHub still shows the pull request open: the MERGED line
-  // is the worker's claim, not a merge.
-  report(mergeStage.assignee.split(':')[1], 'MERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
+  // The guard admitted a merge command, but GitHub still shows the pull
+  // request open: the MERGED line is the worker's claim, not a merge.
+  claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
+  report(mergeStage.assignee.split(':')[1], 'https://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const held = await waitFor(taskNow, now => /could not be verified/.test(now.blocker ?? ''), 'the held card')
   assert.equal(held.mergeCommit ?? null, null)
 })
@@ -718,7 +723,9 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true }, exec)
   assert.equal(queuedFlow.queued, true)
 
-  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
+  // The stage hand-off awaits a worker start, so give the event loop room
+  // instead of assuming one microtask turn is enough.
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   state.handlers.get('subagent/end')({ id: blockerA.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'one done' }] })
   await settle()
 

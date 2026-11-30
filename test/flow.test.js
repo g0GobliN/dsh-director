@@ -88,8 +88,8 @@ test('a missing verdict holds instead of advancing', () => {
 
 test('the merge stage completes on its MERGED line and holds without one', () => {
   assert.deepEqual(
-    nextStep({ stage: 'merge', merged: 'abc1234' }),
-    { action: 'merge', stage: 'merge', round: 1, complete: true, merged: 'abc1234' },
+    nextStep({ stage: 'merge', merged: 'ab'.repeat(20) }),
+    { action: 'merge', stage: 'merge', round: 1, complete: true, merged: 'ab'.repeat(20) },
   )
   const held = nextStep({ stage: 'merge', merged: null })
   assert.equal(held.action, 'hold')

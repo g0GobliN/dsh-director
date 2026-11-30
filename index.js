@@ -24,7 +24,7 @@ import {
   stageSubject,
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
-import { allowMerge, claimAllowance, clearClaim, prNumberOf } from './lib/release.js'
+import { allowMerge, claimAllowance, clearClaim, hasClaim, prNumberOf } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -517,6 +517,11 @@ export function apply(ctx, config = {}) {
       return
     }
     const verdict = parseVerdict(report)
+    // A merge stage that failed never spent its claim, so drop it here instead
+    // of leaving the retry blocked until the claim window closes.
+    if (flow.stage === 'merge' && verdict.verdict === 'fail' && Number.isInteger(flow.allowancePr)) {
+      clearClaim(company.dir.root, flow.allowancePr)
+    }
     // The merge stage has no verdict line: its evidence is the MERGED commit.
     const merged = flow.stage === 'merge' ? mergeShaOf(report) : null
     let step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted, plan: flow.plan, merged })
@@ -546,17 +551,30 @@ export function apply(ctx, config = {}) {
         // A MERGED line is a claim like any other. The allowance is the proof:
         // it only disappears when the guarded shell actually ran the merge, so
         // a fabricated line leaves the token behind and the card stays open.
-        const mergedUrl = prUrlOf(report) ?? task.prUrl ?? null
-        const mergedPr = Number.isInteger(flow.allowancePr) ? flow.allowancePr : prNumberOf(mergedUrl)
+        const mergedUrl = prUrlOf(report)
+        const mergedPr = Number.isInteger(flow.allowancePr) ? flow.allowancePr : null
         const mergedSha = String(step.merged ?? '')
         // The merge is proven by GitHub, not by the attempt: any merge implies
         // the guard admitted it, and the claim only keeps two merges from
         // racing. A report without a pull request or a full sha cannot be
         // checked, so it is held rather than trusted.
-        if (prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
+        if (!mergedUrl || !Number.isInteger(mergedPr) || prNumberOf(mergedUrl) !== mergedPr || !/^[0-9a-f]{40}$/i.test(mergedSha)) {
           settle({
             status: 'REVIEW_REQUIRED',
             blocker: "flow: the merge stage reported MERGED without naming this card's pull request and a full merge commit, so no merge is recorded",
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
+        // The claim is the proof the guard admitted this merge: it is written
+        // only when a merge command for this pull request passes the
+        // allowance check, so a MERGED line with no guarded attempt behind it
+        // never closes a card.
+        if (!hasClaim(company.dir.root, mergedPr)) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: 'flow: the merge stage reported MERGED but no guarded merge claimed this card allowance, so no merge is recorded',
             flow: { ...history, spawned: null },
           })
           void syncKanban(company.getTask(task.id), parent, 'flow')
