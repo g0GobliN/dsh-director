@@ -126,6 +126,38 @@ test('an empty or incomplete state home is unknown and exits 0', (t) => {
   assert.match(partialRun.stdout, /^unknown company\.json/)
 })
 
+test('an invalid argument is one unknown line and exits 0', (t) => {
+  const home = stateHome({
+    workers: { active: [], queue: [] },
+    company: { maxWorkers: 2 },
+  })
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const before = snapshot(home)
+  const result = run(home, ['--bogus'])
+  assert.equal(result.status, 0)
+  assert.equal(result.stderr, '')
+  assert.deepEqual(result.stdout.trim().split('\n'), ['unknown argument: --bogus'])
+  assert.deepEqual(snapshot(home), before)
+})
+
+test('the guard has no debug output outside its single reporter', () => {
+  // A bare console.log is a debug statement, not the documented report line:
+  // the CLI writes exactly one line through `report` and nothing else.
+  const source = readFileSync(SCRIPT, 'utf8')
+  assert.doesNotMatch(source, /console\.log\s*\(/, 'the guard must not print outside its reporter')
+})
+
+test('malformed state JSON is unknown, never an exception', (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'director-guard-bad-json-'))
+  writeFileSync(join(home, 'workers.json'), '{"active": [')
+  writeFileSync(join(home, 'company.json'), JSON.stringify({ maxWorkers: 2 }))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const result = run(home)
+  assert.equal(result.status, 0)
+  assert.equal(result.stderr, '')
+  assert.equal(result.stdout.trim(), 'unknown workers.json invalid')
+})
+
 test('loop mode exits promptly on SIGTERM instead of waiting out the interval', async (t) => {
   const home = stateHome({ workers: { active: [], queue: [] }, company: { maxWorkers: 2 } })
   t.after(() => rmSync(home, { recursive: true, force: true }))

@@ -90,12 +90,12 @@ function parseArgs(argv) {
     } else if (arg === '--interval' || arg.startsWith('--interval=')) {
       const raw = arg === '--interval' ? argv[++index] : arg.slice('--interval='.length)
       const interval = Number(raw)
-      if (!Number.isInteger(interval) || interval <= 0) return { error: 'invalid --interval' }
+      if (!Number.isInteger(interval) || interval <= 0) return { error: 'unknown invalid --interval' }
       options.interval = interval
       options.loop = true
     } else if (arg === '--home' || arg.startsWith('--home=')) {
       const home = arg === '--home' ? argv[++index] : arg.slice('--home='.length)
-      if (typeof home !== 'string' || home.length === 0) return { error: 'invalid --home' }
+      if (typeof home !== 'string' || home.length === 0) return { error: 'unknown invalid --home' }
       options.home = home
     } else {
       return { error: `unknown argument: ${arg}` }
@@ -127,10 +127,8 @@ function report(decision) {
 
 export async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv)
-  if (options.error) {
-    console.log(`unknown ${options.error}`)
-    return 0
-  }
+  // Every outcome, including a bad argument, leaves through the one reporter.
+  if (options.error) return report({ level: 'unknown', message: options.error })
   if (!options.loop) return report(check(options))
   let stopped = false
   let cancelWait = null

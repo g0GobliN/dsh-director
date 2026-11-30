@@ -404,7 +404,13 @@ test('a mirror failure keeps an existing blocker and reports kanban/failed once'
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   const request = { method: 'GET', url: '/director/api/state' }
   await route.handler(request, response)
-  const failed = JSON.parse(response.body).events.filter(event => event.type === 'kanban/failed')
+  let payload
+  try {
+    payload = JSON.parse(response.body)
+  } catch {
+    assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+  }
+  const failed = payload.events.filter(event => event.type === 'kanban/failed')
   assert.equal(failed.length, 1, 'the bridge reports the failure exactly once')
   assert.match(failed[0].detail ?? failed[0].note ?? JSON.stringify(failed[0]), /kanban_add_card is unavailable/)
 })
