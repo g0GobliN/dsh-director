@@ -124,3 +124,8 @@ test('repair is a stage the machine records', () => {
   assert.ok(STAGES.includes('repair'))
   assert.equal(flowOf({ flow: { stage: 'repair', round: 2 } }).stage, 'repair')
 })
+
+test('a closing code fence after the verdict does not unseat it', () => {
+  assert.equal(parseVerdict('Work done.\n\n```\nDIRECTOR-VERDICT: PASS\n```').verdict, 'pass')
+  assert.equal(parseVerdict('Broke it.\n\nFINDINGS:\n- a.mjs:1 wrong\n\nDIRECTOR-VERDICT: FAIL\n```').verdict, 'fail')
+})
