@@ -68,6 +68,22 @@ test('an allowance refuses a head that is not a full commit sha', () => {
   }
 })
 
+test('a failed merge can be retried once its claim has aged', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'director-retry-'))
+  const now = Date.now()
+  const url = 'https://github.com/g0GobliN/dsh-director/pull/21'
+  const command = `gh pr merge 21 --squash --match-head-commit ${HEAD}`
+  allowMerge({ dir, prUrl: url, headSha: HEAD, now })
+  assert.equal(claimAllowance({ dir, command, now }).ok, true)
+  // The merge failed on a conflict: the claim is still looking fresh, so a
+  // second attempt waits instead of racing the first.
+  assert.equal(checkAllowance({ dir, command, now: now + 1000 }).ok, false)
+  // Once the claim has aged the token is untouched and the retry is admitted.
+  const retried = claimAllowance({ dir, command, now: now + CLAIM_TTL_MS + 1 })
+  assert.equal(retried.ok, true)
+  assert.equal(existsSync(allowanceFile(dir, 21)), true)
+})
+
 test('a merge command claims the allowance once while the merge is in flight', () => {
   const { dir, now, done } = sandbox()
   try {
