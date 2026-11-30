@@ -127,6 +127,12 @@ export function apply(ctx, config = {}) {
       boardTitle: company.config.kanban?.boardTitle ?? 'Director',
       cacheMs: company.config.kanban?.cacheMs ?? 60_000,
       comments: company.config.kanban?.syncComments !== false,
+      // A task whose mirror stays broken must be visible on the Director board,
+      // not only in an event stream.
+      onTerminalFailure: (taskId, reason) => {
+        if (company.getTask(taskId)) company.updateTask(taskId, { blocker: 'kanban-mirror' }, 'director')
+        company.logEvent('kanban/failed', { taskId, reason, error: reason }, 'director')
+      },
     },
     call: async (tool, args) => {
       if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
@@ -161,8 +167,9 @@ export function apply(ctx, config = {}) {
       }
       company.logEvent('kanban/synced', { taskId: task.id, cardId: link?.cardId ?? null, column: link?.column ?? null, reason }, 'director')
       return link
-    } catch (error) {
-      company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
+    } catch {
+      // The bridge reports the terminal failure itself: it sets the
+      // `kanban-mirror` blocker and logs the existing `kanban/failed` event.
       return null
     }
   }

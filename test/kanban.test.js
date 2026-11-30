@@ -45,7 +45,7 @@ test('report comments quote the report and never exceed the note limit', () => {
   assert.ok(comment.length <= 2000)
 })
 
-function fakeBoard({ columns = [], failOn, refuseOn, hideCardId, dropCard } = {}) {
+function fakeBoard({ columns = [], failOn, failOnceOn, refuseOn, hideCardId, dropCard } = {}) {
   const calls = []
   const state = { columns: columns.map(column => ({ ...column })), cards: new Map(), nextId: 1 }
   // The installed host answers `{ board: { columns, cards }, message, warnings }`
@@ -58,6 +58,10 @@ function fakeBoard({ columns = [], failOn, refuseOn, hideCardId, dropCard } = {}
   const call = async (name, args) => {
     calls.push([name, args])
     if (failOn === name) throw new Error(`boom:${name}`)
+    if (failOnceOn === name) {
+      failOnceOn = undefined
+      throw new Error(`boom-once:${name}`)
+    }
     if (refuseOn === name) return envelope({ error: `refused:${name}` })
     if (name === 'kanban_get') return envelope({ message: 'Board loaded' })
     if (name === 'kanban_add_column') {
@@ -113,8 +117,53 @@ test('review and completion post the report as a comment', async () => {
 
 test('a board failure surfaces instead of being swallowed by the bridge', async () => {
   const { call } = fakeBoard({ failOn: 'kanban_add_card' })
-  const bridge = createKanbanBridge({ call })
+  const bridge = createKanbanBridge({ call, options: { mirrorRetryDelayMs: 0 } })
   await assert.rejects(() => bridge.syncTask({ id: 't3', subject: 'Fail', status: 'QUEUED' }), /boom:kanban_add_card/)
+})
+
+test('a transient card-create throw is retried once, then creates one card', async () => {
+  const { call, calls, state } = fakeBoard({ failOnceOn: 'kanban_add_card' })
+  const bridge = createKanbanBridge({ call, options: { mirrorRetryDelayMs: 0 } })
+  const link = await bridge.syncTask({ id: 't5', subject: 'Transient', status: 'QUEUED' })
+  assert.ok(link.cardId)
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_card').length, 2, 'two attempts total')
+  assert.equal(state.cards.size, 1, 'one card, not a duplicate')
+})
+
+test('a terminal mirror failure is attempted twice and reported once', async () => {
+  const { call, calls } = fakeBoard({ failOn: 'kanban_add_card' })
+  const failures = []
+  const bridge = createKanbanBridge({
+    call,
+    options: {
+      mirrorRetryDelayMs: 0,
+      onTerminalFailure: (taskId, reason) => failures.push([taskId, reason]),
+    },
+  })
+  await assert.rejects(
+    () => bridge.syncTask({ id: 't6', subject: 'Always fails', status: 'QUEUED' }),
+    /boom:kanban_add_card/,
+  )
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_card').length, 2, 'two attempts total')
+  assert.deepEqual(failures, [['t6', 'boom:kanban_add_card']], 'one terminal report with the reason')
+})
+
+test('a deterministic host refusal is not retried', async () => {
+  const { call, calls } = fakeBoard({ refuseOn: 'kanban_add_card' })
+  const failures = []
+  const bridge = createKanbanBridge({
+    call,
+    options: {
+      mirrorRetryDelayMs: 0,
+      onTerminalFailure: (taskId, reason) => failures.push([taskId, reason]),
+    },
+  })
+  await assert.rejects(
+    () => bridge.syncTask({ id: 't7', subject: 'Refused', status: 'QUEUED' }),
+    /refused:kanban_add_card/,
+  )
+  assert.equal(calls.filter(([name]) => name === 'kanban_add_card').length, 1, 'refusal fails at once')
+  assert.deepEqual(failures, [['t7', 'refused:kanban_add_card']])
 })
 
 test('an existing board is not duplicated', async () => {
