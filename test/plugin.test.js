@@ -19,6 +19,8 @@ after(() => {
 function harness(options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'director-plugin-'))
   homes.push(home)
+  // Tools named here answer with a host-level error, the way a broken bridge does.
+  const failTools = new Set(options.failTools ?? [])
   const state = {
     tools: [],
     sections: [],
@@ -44,7 +46,9 @@ function harness(options = {}) {
         return {
           results: parsed.map(({ call, args }) => ({
             callId: call.id,
-            result: { isError: false, value: respond(call.name, args, state.kanban), content: [] },
+            result: failTools.has(call.name)
+              ? { isError: true, content: [{ type: 'text', text: `${call.name} is unavailable` }] }
+              : { isError: false, value: respond(call.name, args, state.kanban), content: [] },
           })),
         }
       },
@@ -380,6 +384,58 @@ test('spawning a worker mirrors the task onto the kanban board', async () => {
   const task = state.tools.find(item => item.name === 'director_task')
   const listed = await task.execute({ action: 'list' })
   assert.ok(listed.tasks[0].kanbanCardId, 'the card id is stored on the task')
+})
+
+test('a mirror failure keeps an existing blocker and reports kanban/failed once', async () => {
+  const { state } = harness({ failTools: ['kanban_add_card'] })
+  const task = toolOf(state, 'director_task')
+  // No agent in the exec context: the create-time mirror is skipped, so only the
+  // explicit sync below can fail.
+  const created = await task.execute({ action: 'create', subject: 'Blocked mirror' })
+  // addTask starts every card without a blocker, so the CEO has to set one.
+  await task.execute({ action: 'update', id: created.id, blocker: 'waiting on review' })
+  const kanban = toolOf(state, 'director_kanban')
+  const synced = await kanban.execute({ action: 'sync', taskId: created.id }, { agent: sessionAgent('sess-mirror') })
+  assert.equal(synced.synced, null, 'a failed mirror returns no link')
+  const after = await task.execute({ action: 'get', id: created.id })
+  assert.match(after.blocker, /waiting on review/, 'the real blocker survives the mirror failure')
+  assert.match(after.blocker, /kanban-mirror/, 'the mirror failure is appended, not substituted')
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  const request = { method: 'GET', url: '/director/api/state' }
+  await route.handler(request, response)
+  let payload
+  try {
+    payload = JSON.parse(response.body)
+  } catch {
+    assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+  }
+  const failed = payload.events.filter(event => event.type === 'kanban/failed')
+  assert.equal(failed.length, 1, 'the bridge reports the failure exactly once')
+  assert.match(failed[0].detail ?? failed[0].note ?? JSON.stringify(failed[0]), /kanban_add_card is unavailable/)
+})
+
+test('a successful sync clears a stale kanban-mirror blocker and keeps a real one', async () => {
+  const { state } = harness()
+  const task = toolOf(state, 'director_task')
+  // A recovered card: the mirror failed earlier, then a later sync succeeds.
+  const recovered = await task.execute({ action: 'create', subject: 'Recovered mirror' })
+  await task.execute({ action: 'update', id: recovered.id, blocker: 'kanban-mirror' })
+  // A real blocker that also carries the mirror failure must survive.
+  const real = await task.execute({ action: 'create', subject: 'Real blocker' })
+  await task.execute({ action: 'update', id: real.id, blocker: 'waiting on review; kanban-mirror' })
+
+  const kanban = toolOf(state, 'director_kanban')
+  const exec = { agent: sessionAgent('sess-recovered') }
+  const recoveredSync = await kanban.execute({ action: 'sync', taskId: recovered.id }, exec)
+  const realSync = await kanban.execute({ action: 'sync', taskId: real.id }, exec)
+  assert.ok(recoveredSync.synced?.cardId, 'the recovered card synced')
+  assert.ok(realSync.synced?.cardId, 'the card with a real blocker synced')
+
+  const afterRecovered = await task.execute({ action: 'get', id: recovered.id })
+  assert.equal(afterRecovered.blocker, null, 'the stale kanban-mirror blocker is cleared')
+  const afterReal = await task.execute({ action: 'get', id: real.id })
+  assert.equal(afterReal.blocker, 'waiting on review', 'the real blocker survives the clear')
 })
 
 test('director_kanban reads the board and mirrors open tasks', async () => {

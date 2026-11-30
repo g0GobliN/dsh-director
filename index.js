@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
 import { createImprover } from './lib/improve.js'
-import { createKanbanBridge, parseBoard } from './lib/kanban.js'
+import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
@@ -127,6 +127,28 @@ export function apply(ctx, config = {}) {
       boardTitle: company.config.kanban?.boardTitle ?? 'Director',
       cacheMs: company.config.kanban?.cacheMs ?? 60_000,
       comments: company.config.kanban?.syncComments !== false,
+      // A task whose mirror stays broken must be visible on the Director board,
+      // not only in an event stream.
+      onTerminalFailure: (taskId, reason) => {
+        // A mirror failure only blocks work that has not been handed on yet. A
+        // card waiting on review, in PR or finished keeps the blocker that says
+        // why it is there, and a board-wide outage must not paint every card.
+        const task = company.getTask(taskId)
+        const parked = ['REVIEW_REQUIRED', 'PR_OPEN', 'COMPLETED', 'CANCELLED', 'FAILED', 'BLOCKED']
+        const inFlight = task && !parked.includes(task.status)
+        if (inFlight) {
+          const existing = task.blocker ? String(task.blocker) : ''
+          const blocker = existing.includes('kanban-mirror')
+            ? existing
+            : existing
+              ? `${existing}; kanban-mirror`
+              : 'kanban-mirror'
+          // getTask and updateTask run in the same synchronous turn, so the
+          // composition above cannot lose a concurrent change between them.
+          if (blocker !== existing) company.updateTask(taskId, { blocker }, 'director')
+        }
+        company.logEvent('kanban/failed', { taskId, reason, error: reason }, 'director')
+      },
     },
     call: async (tool, args) => {
       if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
@@ -159,10 +181,22 @@ export function apply(ctx, config = {}) {
       if (link?.cardId && link.cardId !== task.kanbanCardId) {
         company.updateTask(task.id, { kanbanCardId: link.cardId }, 'director')
       }
+      // A card that synced again is no longer broken, so a mirror failure the
+      // task recovered from must not keep claiming the board is stale.
+      const current = company.getTask(task.id)
+      if (current) {
+        const blocker = withoutMirrorBlocker(current.blocker)
+        if (blocker !== current.blocker) company.updateTask(task.id, { blocker }, 'director')
+      }
       company.logEvent('kanban/synced', { taskId: task.id, cardId: link?.cardId ?? null, column: link?.column ?? null, reason }, 'director')
       return link
     } catch (error) {
-      company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
+      // The bridge reports a terminal failure through `onTerminalFailure`; this
+      // fallback keeps the event stream honest when it did not report (a bridge
+      // configured without that hook).
+      if (!error?.kanbanReported) {
+        company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
+      }
       return null
     }
   }
