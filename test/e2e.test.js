@@ -62,6 +62,13 @@ function harness() {
           results: parsed.map(({ call, args }) => {
             if (call.name === 'bash') {
               state.commands.push(args.command)
+              // The flow now runs a stage's verify commands through this seam, so a
+              // shell command and a GitHub lookup must not share one answer: a merge
+              // lookup wants the pull request, a verify run wants its exit code.
+              if (!/^\s*gh\s/.test(String(args.command ?? ''))) {
+                const exitCode = state.exitCodes?.[args.command] ?? 0
+                return { callId: call.id, result: { isError: false, value: JSON.stringify({ exitCode, stdout: '', stderr: '' }), content: [] } }
+              }
               const answer = state.gh ?? DEFAULT_GH
               return { callId: call.id, result: { isError: false, value: JSON.stringify(answer), content: [] } }
             }
