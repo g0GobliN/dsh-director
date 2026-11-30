@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCompany } from '../lib/core.js'
+import { createCompany, readJson } from '../lib/core.js'
+import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
 
 function workspace() {
@@ -239,4 +240,365 @@ test('worker prompt carries identity, soul, acceptance and the report format', (
   } finally {
     dispose()
   }
+})
+
+// ---------------------------------------------------------------- admission #8
+
+function clocked(home) {
+  const state = { ms: Date.parse('2026-01-01T00:00:00.000Z') }
+  const now = () => new Date(state.ms)
+  return { state, now, company: createCompany({ home, now }) }
+}
+
+test('a heartbeating worker is never stale; a silent one is reconciled back to the queue', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Long run', assignee: 'coder', status: 'QUEUED' })
+    const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(worker.worker.id, 'child-1')
+    // Progress keeps the slot: half a stale window elapses, then a heartbeat.
+    state.ms += company.config.staleAfterMs / 2
+    company.heartbeat(worker.worker.id)
+    state.ms += company.config.staleAfterMs / 2 - 1000
+    assert.deepEqual(company.staleWorkers(), [])
+    // A reported task update is progress too, without any explicit heartbeat.
+    state.ms += company.config.staleAfterMs - 1000
+    company.updateTask(task.id, { report: 'still working' })
+    assert.equal(company.staleWorkers().length, 0)
+    // Silence past the window with no liveness source: the slot is reclaimed.
+    state.ms += company.config.staleAfterMs + 1000
+    assert.equal(company.staleWorkers().length, 1)
+    const reconciled = company.reconcileWorkers()
+    assert.equal(reconciled.length, 1)
+    assert.equal(company.activeWorkers().length, 0)
+    assert.equal(company.availableSlots(), company.config.maxWorkers)
+    // The card never ran, so the reclaimed slot is not a failure: it keeps its
+    // streak and only loses the lease.
+    const queued = company.getTask(task.id)
+    assert.equal(queued.status, 'QUEUED')
+    assert.equal(queued.blocker, null)
+    assert.equal(queued.consecutiveFailures, 0)
+    assert.equal(queued.claimLock, null)
+    assert.ok(company.listEvents(50).some(event => event.type === 'worker/exited'))
+    // A second pass cannot release the same worker twice.
+    assert.deepEqual(company.reconcileWorkers(), [])
+    assert.equal(company.getTask(task.id).consecutiveFailures, 0)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a live child is never reconciled, however old its heartbeat is', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Long child', assignee: 'coder', status: 'QUEUED' })
+    const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(worker.worker.id, 'child-live')
+    state.ms += company.config.staleAfterMs * 10
+    const reconciled = company.reconcileWorkers(item => item.childId === 'child-live' ? true : undefined)
+    assert.deepEqual(reconciled, [])
+    assert.equal(company.activeWorkers().length, 1)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('maxPerAgent defaults to one and queues a second worker for the same specialist', () => {
+  const { company, dispose } = workspace()
+  try {
+    assert.equal(company.config.maxPerAgent, 1)
+    const first = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
+    assert.equal(first.ok, true)
+    // Different session id, so this is the per-agent cap, not the duplicate guard.
+    const capped = company.acquire({ agentId: 'coder', sessionId: 's2', taskId: 't2' })
+    assert.equal(capped.ok, false)
+    assert.equal(capped.reason, 'agent-limit-reached')
+    const other = company.acquire({ agentId: 'qa', sessionId: 's1', taskId: 't3' })
+    assert.equal(other.ok, true)
+    assert.throws(() => company.updateConfig({ maxPerAgent: 0 }), /maxPerAgent must be an integer between 1 and 8/)
+    assert.throws(() => company.updateConfig({ maxPerAgent: 9 }), /maxPerAgent must be an integer between 1 and 8/)
+    company.updateConfig({ maxPerAgent: 2 })
+    company.release(other.worker.id)
+    const second = company.acquire({ agentId: 'coder', sessionId: 's3', taskId: 't4' })
+    assert.equal(second.ok, true)
+  } finally {
+    dispose()
+  }
+})
+
+// ---------------------------------------------------------------- failures #9
+
+test('two consecutive failures block the task and nextQueued never returns it', () => {
+  const { company, dispose } = workspace()
+  try {
+    const task = company.addTask({ subject: 'Fragile', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(company.nextQueued().id, task.id)
+    company.updateTask(task.id, { status: 'FAILED', blocker: 'first boom' }, 'controller')
+    assert.equal(company.getTask(task.id).consecutiveFailures, 1)
+    // A retry keeps the streak: the blocker is not the owner's reset.
+    company.updateTask(task.id, { status: 'QUEUED', blocker: 'retry' }, 'controller')
+    assert.equal(company.getTask(task.id).consecutiveFailures, 1)
+    assert.equal(company.nextQueued().id, task.id)
+    company.updateTask(task.id, { status: 'FAILED', blocker: 'second boom' }, 'controller')
+    const blocked = company.getTask(task.id)
+    assert.equal(blocked.status, 'BLOCKED')
+    assert.equal(blocked.blocker, 'failure-limit')
+    assert.equal(blocked.consecutiveFailures, 2)
+    assert.equal(company.nextQueued(), null)
+    // An edit or a plain requeue at the limit is not new evidence of failure:
+    // only a recorded failure transition can (re)block the card.
+    company.updateTask(task.id, { report: 'owner note' }, 'owner')
+    assert.equal(company.getTask(task.id).status, 'BLOCKED')
+    assert.equal(company.getTask(task.id).consecutiveFailures, 2)
+    company.updateTask(task.id, { status: 'QUEUED' }, 'owner')
+    const requeued = company.getTask(task.id)
+    assert.equal(requeued.status, 'QUEUED')
+    assert.equal(requeued.consecutiveFailures, 2)
+    // The owner's reset clears both the blocker and the streak.
+    company.updateTask(task.id, { status: 'QUEUED', blocker: null }, 'owner')
+    const reset = company.getTask(task.id)
+    assert.equal(reset.status, 'QUEUED')
+    assert.equal(reset.blocker, null)
+    assert.equal(reset.consecutiveFailures, 0)
+    assert.equal(company.nextQueued().id, task.id)
+    // A success resets the counter.
+    company.updateTask(task.id, { status: 'FAILED' }, 'controller')
+    assert.equal(company.getTask(task.id).consecutiveFailures, 1)
+    company.updateTask(task.id, { status: 'COMPLETED' }, 'owner')
+    assert.equal(company.getTask(task.id).consecutiveFailures, 0)
+    assert.throws(() => company.updateConfig({ failureLimit: 11 }), /failureLimit must be an integer between 1 and 10/)
+    assert.throws(() => company.updateConfig({ failureLimit: 0 }), /failureLimit must be an integer between 1 and 10/)
+  } finally {
+    dispose()
+  }
+})
+
+test('reconcile counts a failure only for a card that was actually RUNNING', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const neverRan = company.addTask({ subject: 'Never ran', assignee: 'coder', status: 'QUEUED' })
+    const ranOnce = company.addTask({ subject: 'Ran once', assignee: 'qa', status: 'QUEUED' })
+    const a = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: neverRan.id })
+    company.attachChild(a.worker.id, 'child-a')
+    company.updateTask(ranOnce.id, { status: 'RUNNING', sessionId: 's2' })
+    const b = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: ranOnce.id })
+    company.attachChild(b.worker.id, 'child-b')
+    state.ms += company.config.staleAfterMs + 1000
+    assert.equal(company.reconcileWorkers().length, 2)
+    const queued = company.getTask(neverRan.id)
+    assert.equal(queued.status, 'QUEUED')
+    assert.equal(queued.consecutiveFailures, 0)
+    assert.equal(queued.blocker, null)
+    const failed = company.getTask(ranOnce.id)
+    assert.equal(failed.status, 'QUEUED')
+    assert.equal(failed.consecutiveFailures, 1)
+    assert.equal(failed.blocker, 'worker-exited')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a child that dies at the limit blocks the task instead of requeueing it', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Dies twice', assignee: 'coder', status: 'QUEUED' })
+    for (let attempt = 0; attempt < company.config.failureLimit; attempt += 1) {
+      const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+      company.attachChild(worker.worker.id, `child-${attempt}`)
+      company.updateTask(task.id, { status: 'RUNNING' })
+      state.ms += company.config.staleAfterMs + 1000
+      company.reconcileWorkers()
+    }
+    const dead = company.getTask(task.id)
+    assert.equal(dead.consecutiveFailures, company.config.failureLimit)
+    assert.equal(dead.status, 'BLOCKED')
+    assert.equal(dead.blocker, 'failure-limit')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// ------------------------------------------------------------- claim lease #10
+
+test('two concurrent claims on one free task: exactly one wins the exclusive lock', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const first = createCompany({ home })
+    const second = createCompany({ home })
+    const task = first.addTask({ subject: 'Only once', assignee: 'coder', status: 'QUEUED' })
+    // Both pumps read the same free task before either writes: the lock file,
+    // not the task record, decides who wins.
+    const [a, b] = await Promise.all([
+      first.claimTask(task.id, 'lock-a'),
+      second.claimTask(task.id, 'lock-b'),
+    ])
+    const winners = [a, b].filter(result => result === true)
+    assert.equal(winners.length, 1)
+    const loser = a === true ? b : a
+    assert.equal(loser.ok, false)
+    assert.equal(loser.reason, 'claim-held')
+    const winner = a === true ? first : second
+    const held = winner.getTask(task.id)
+    assert.equal(held.claimLock, a === true ? 'lock-a' : 'lock-b')
+    assert.equal(winner.listEvents(50).filter(event => event.type === 'claim/acquired').length, 1)
+    // A writer that saved a task copy read before the claim cannot hand it out
+    // again: the exclusive lock file is still there.
+    const taskFile = join(home, 'tasks', `${task.id}.json`)
+    let stale = null
+    try {
+      stale = JSON.parse(readFileSync(taskFile, 'utf8'))
+    } catch (error) {
+      assert.fail(`the published task record is not valid JSON: ${error.message}`)
+    }
+    writeFileSync(taskFile, JSON.stringify({ ...stale, claimLock: null, claimExpires: null }, null, 2))
+    const third = await first.claimTask(task.id, 'lock-c')
+    assert.equal(third.reason, 'claim-held')
+    // Releasing by the wrong id is refused; the owner can hand it over.
+    assert.equal(winner.releaseClaim(task.id, 'lock-wrong'), false)
+    assert.equal((await first.claimTask(task.id, 'lock-c')).reason, 'claim-held')
+    assert.equal(winner.releaseClaim(task.id, held.claimLock), true)
+    assert.equal(await first.claimTask(task.id, 'lock-c'), true)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an expired claim is reclaimable and the takeover is logged', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const other = createCompany({ home, now: () => new Date(state.ms) })
+    const task = company.addTask({ subject: 'Lease', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-a'), true)
+    state.ms += company.config.claimTtlMs + 1000
+    assert.equal(await other.claimTask(task.id, 'lock-b'), true)
+    assert.equal(other.getTask(task.id).claimLock, 'lock-b')
+    assert.ok(other.listEvents(50).some(event => event.type === 'claim/expired'))
+    assert.ok(other.listEvents(50).some(event => event.type === 'claim/acquired'))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a third writer that wins the takeover gap is reported and its lock stays', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Gap race', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-old'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.claimTtlMs + 1000
+    // The takeover renames the expired lock aside. Before its replacement
+    // create, a third writer claims that gap; the answer must be a fresh read
+    // naming the third writer, not a retry drawn from the takeover budget.
+    let raced = false
+    const log = company.logEvent.bind(company)
+    company.logEvent = (type, data, actor) => {
+      if (type === 'claim/expired' && data.lockId === 'lock-new' && !raced) {
+        raced = true
+        writeFileSync(lockFile, `${JSON.stringify({ lockId: 'lock-third', expires: state.ms + company.config.claimTtlMs })}\n`)
+      }
+      return log(type, data, actor)
+    }
+    const claim = await company.claimTask(task.id, 'lock-new')
+    assert.equal(raced, true)
+    assert.equal(claim.ok, false)
+    assert.equal(claim.reason, 'claim-held')
+    assert.equal(claim.heldBy, 'lock-third')
+    // The loser must not have removed the winner's lock file.
+    assert.equal(existsSync(lockFile), true)
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-third')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an exhausted takeover budget never answers claim-held without a lock file', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Budget race', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-old'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.claimTtlMs + 1000
+    // A competing writer keeps re-creating an already expired lease, so every
+    // iteration consumes the budget; after the last rename nobody does. The
+    // claim must still end with a lock file on disk, never a bare "held".
+    let expiries = 0
+    const log = company.logEvent.bind(company)
+    company.logEvent = (type, data, actor) => {
+      if (type === 'claim/expired' && data.lockId === 'lock-new' && ++expiries < 4) {
+        writeFileSync(lockFile, `${JSON.stringify({ lockId: `stale-${expiries}`, expires: state.ms - 1000 })}\n`)
+      }
+      return log(type, data, actor)
+    }
+    const claim = await company.claimTask(task.id, 'lock-new')
+    if (claim === true) {
+      assert.equal(readJson(lockFile, null)?.lockId, 'lock-new')
+    } else {
+      assert.equal(claim.reason, 'claim-held')
+      assert.equal(existsSync(lockFile), true)
+      assert.equal(readJson(lockFile, null)?.lockId, `stale-${expiries}`)
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale terminal update keeps the live holder lease', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { company } = clocked(home)
+    const task = company.addTask({ subject: 'Live lease', assignee: 'coder', status: 'QUEUED' })
+    assert.equal(await company.claimTask(task.id, 'lock-live'), true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    // A caller that read the card before the claim reports a terminal outcome:
+    // it does not hold the lease, so it must clear nothing.
+    company.updateTask(task.id, { status: 'COMPLETED' }, 'controller', 'lock-stale')
+    assert.equal(company.getTask(task.id).claimLock, 'lock-live')
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-live')
+    // The holder itself may still drop it.
+    assert.equal(company.releaseClaim(task.id, 'lock-live'), true)
+    assert.equal(company.getTask(task.id).claimLock, null)
+    assert.equal(existsSync(lockFile), false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('reconcile skips a worker with no lock id and never clears the newer lease', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Handover', assignee: 'coder', status: 'QUEUED' })
+    // A dead reservation admitted before the lease existed carries no lock id.
+    const dead = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(dead.worker.id, 'child-dead')
+    // A newer worker owns the card now.
+    assert.equal(await company.claimTask(task.id, 'lock-new'), true)
+    const live = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: task.id, claimLock: 'lock-new' })
+    assert.equal(live.ok, true)
+    const lockFile = join(home, 'claims', `${task.id}.lock`)
+    state.ms += company.config.staleAfterMs + 1000
+    const reconciled = company.reconcileWorkers(item => item.childId === 'child-dead' ? false : true)
+    assert.equal(reconciled.length, 1)
+    assert.equal(company.getTask(task.id).claimLock, 'lock-new')
+    assert.equal(readJson(lockFile, null)?.lockId, 'lock-new')
+    // A release without an owner id is refused, never applied to live work.
+    assert.equal(company.releaseClaim(task.id), false)
+    assert.equal(existsSync(lockFile), true)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('the kanban card note carries the failure count when there is one', () => {
+  const note = cardNote({ id: 't1', subject: 'Fragile', consecutiveFailures: 2, blocker: 'failure-limit' })
+  assert.match(note, /^Failures: 2$/m)
+  assert.match(note, /\*\*Blocker\*\*: failure-limit/)
+  assert.doesNotMatch(cardNote({ id: 't2', subject: 'Fine', consecutiveFailures: 0 }), /Failures:/)
 })

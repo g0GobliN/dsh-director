@@ -240,8 +240,29 @@ export function apply(ctx, config = {}) {
 
   // --------------------------------------------------------- worker lifecycle
 
+  // Host lifecycle events name the child as `id`; older shapes used `childId`.
+  // One helper keeps progress and end from drifting apart.
+  const eventChildId = info => info?.id ?? info?.childId ?? null
+  const workerForEvent = info => {
+    const childId = eventChildId(info)
+    if (!childId) return null
+    return company.workers.active.find(item => item.childId === childId) ?? null
+  }
+
+  // The subagent service exposes no live-session list to a plugin, so a slot
+  // is reconciled from its heartbeat (see Company.reconcileWorkers); this
+  // listener keeps that heartbeat fresh whenever a host does emit progress.
+  ctx.on('subagent/progress', info => {
+    // Not every host emits progress; when one does, it proves the child is alive.
+    const worker = workerForEvent(info)
+    if (!worker) return
+    company.heartbeat(worker.id)
+    // Progress also renews the task lease, so a long stage cannot lose it.
+    if (worker.taskId) company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+  })
+
   ctx.on('subagent/end', info => {
-    const worker = company.workers.active.find(item => item.childId === info.id)
+    const worker = workerForEvent(info)
     if (!worker) return
     const report = textOf(info.lastAssistantMessage)
     if (worker.taskId) {
@@ -251,10 +272,13 @@ export function apply(ctx, config = {}) {
           status: 'REVIEW_REQUIRED',
           report: report || null,
           blocker: info.stopReason === 'completed' ? null : `worker stopped: ${info.stopReason}`,
-        }, 'worker')
+        }, 'worker', worker.claimLock ?? null)
       }
     }
     company.release(worker.id, { status: info.stopReason })
+    // The worker that answered for the stage no longer owns the card's lease;
+    // hand it back before the flow claims the next stage.
+    if (worker.taskId) company.releaseClaim(worker.taskId, worker.claimLock ?? undefined)
     company.logEvent('worker/report', { workerId: worker.id, taskId: worker.taskId, stopReason: info.stopReason, bytes: report.length }, 'worker')
     const finished = worker.taskId ? company.getTask(worker.taskId) : null
     const parent = ceoBySession.get(worker.sessionId) ?? null
@@ -318,14 +342,26 @@ export function apply(ctx, config = {}) {
     if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
     const model = resolveModel(agent, override)
     if (model.problem) throw new Error(model.problem)
+    // One spawn owns the task. A second Company over the same home (or a second
+    // pump) reads the lease and refuses instead of starting a duplicate worker.
+    const claimLock = `claim_${randomUUID().slice(0, 10)}`
+    const claim = await company.claimTask(task.id, claimLock)
+    if (claim !== true) {
+      company.logEvent('worker/claim-denied', { taskId: task.id, reason: claim.reason }, 'controller')
+      return { queued: true, claimDenied: true, reason: claim.reason, slots: company.availableSlots(), task }
+    }
     const reservation = company.acquire({
       agentId: agent.id,
       agentName: agent.name,
       taskId: task.id,
       sessionId: sessionIdOf(parentAgent),
+      claimLock,
       label: task.subject,
     })
-    if (!reservation.ok) return { queued: true, reason: reservation.reason, slots: reservation.slots, task }
+    if (!reservation.ok) {
+      company.releaseClaim(task.id, claimLock)
+      return { queued: true, reason: reservation.reason, slots: reservation.slots, task }
+    }
     company.updateTask(task.id, { status: 'RUNNING', assignee: agent.id, attempts: (task.attempts ?? 0) + 1 }, 'ceo')
     try {
       const started = await subagents.startActivation({
@@ -350,8 +386,9 @@ export function apply(ctx, config = {}) {
       company.logEvent('worker/spawned', { model: model.inherited ? 'inherit' : model.options, workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
       return { queued: false, worker: reservation.worker, childId: started.childId, name: started.name, taskId: task.id }
     } catch (error) {
+      company.releaseClaim(task.id, claimLock)
       company.release(reservation.worker.id, { status: 'failed' })
-      company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller')
+      company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller', claimLock)
       throw error
     }
   }
@@ -503,6 +540,7 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     async execute(args) {
+      company.reconcileWorkers()
       const stats = company.stats()
       const result = {
         ...stats,
@@ -564,8 +602,9 @@ export function apply(ctx, config = {}) {
       })
       void syncKanban(company.getTask(task.id), exec.agent, 'spawn')
       if (started.queued) {
-        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
-        return { queued: true, taskId: task.id, reason: started.reason, slots: started.slots, note: `Worker limit is ${company.config.maxWorkers}. Call director_pump when a slot frees, or wait for the automatic pump.` }
+        // A claim held elsewhere is not this task's own queue position.
+        if (!started.claimDenied) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+        return { queued: true, taskId: task.id, reason: started.reason, slots: started.slots, note: `Could not start (${started.reason}); the pool allows ${company.config.maxWorkers} workers and ${company.config.maxPerAgent} per agent. Call director_pump when a slot frees, or wait for the automatic pump.` }
       }
       return { queued: false, taskId: task.id, workerId: started.worker.id, childId: started.childId, name: started.name, agent: agent.id, slots: company.availableSlots() }
     },
@@ -585,6 +624,7 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('director_pump requires a live agent context')
+      company.reconcileWorkers()
       const started = []
       const budget = Math.max(1, Math.min(8, Number(args?.limit ?? company.availableSlots())))
       for (let index = 0; index < budget; index += 1) {
@@ -597,7 +637,8 @@ export function apply(ctx, config = {}) {
           continue
         }
         const result = await startWorker(exec.agent, task, agent, exec.signal)
-        started.push(result.queued ? { taskId: task.id, queued: true } : { taskId: task.id, childId: result.childId })
+        started.push(result.queued ? { taskId: task.id, queued: true, reason: result.reason } : { taskId: task.id, childId: result.childId })
+        if (result.claimDenied) break
       }
       return { started, slots: company.availableSlots(), queued: company.stats().company.queued }
     },
@@ -620,7 +661,7 @@ export function apply(ctx, config = {}) {
         acceptance: { type: 'array', items: { type: 'string' } },
         files: { type: 'array', items: { type: 'string' } },
         report: { type: 'string' },
-        blocker: { type: 'string' },
+        blocker: { type: ['string', 'null'], description: 'Blocker text. Send null with status QUEUED to clear the blocker and the failure counter.' },
         sessionId: { type: 'string' },
       },
       required: ['action'],
