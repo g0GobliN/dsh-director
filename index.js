@@ -657,7 +657,7 @@ export function apply(ctx, config = {}) {
       // A change that was never explained on the pull request is not ready to
       // merge: the reviewer has to hear what moved and why.
       const cardPr = prNumberOf(prUrl)
-      const said = [prCommentOf(report, cardPr), task.prComment]
+      const said = [prCommentOf(report, cardPr), task.prComment, ...(task.flow?.comments ?? [])]
         .find(url => url && (cardPr === null || prNumberOf(url) === cardPr)) ?? null
       if (!said) {
         settle({ status: 'BLOCKED', blocker: 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer', flow: { ...history, spawned: null } })
@@ -694,6 +694,11 @@ export function apply(ctx, config = {}) {
       // reported must not find a claim it can match while the next stage starts.
       flow: {
         ...history,
+        // Every comment any stage reported, so a review does not have to repeat
+        // what the implementer already said on the pull request.
+        ...(prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))
+          ? { comments: [...new Set([...(history.comments ?? []), prCommentOf(report, step.prUrl ? prNumberOf(step.prUrl) : prNumberOf(task.prUrl))])] }
+          : {}),
         stage: step.stage,
         round: step.round,
         spawned: null,
@@ -813,19 +818,17 @@ export function apply(ctx, config = {}) {
         model: args.model,
         reasoningEffort: args.reasoningEffort,
       })
-      // The goal file is the workspace's own record of what it is chasing: the
-      // intent is written down as soon as the task is accepted, so a later
-      // session can see it even if the card is gone. A refused claim wrote
-      // nothing, because no work started.
-      if (!started?.claimDenied && company.config.goals?.enabled !== false) {
-        const goalFile = recordGoal(goalRootOf(agent), { subject: task.subject, objective: task.description, taskId: task.id })
-        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
-      }
       void syncKanban(company.getTask(task.id), exec.agent, 'spawn')
       if (started.queued) {
         // A claim held elsewhere is not this task's own queue position.
         if (!started.claimDenied) company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
         return { queued: true, taskId: task.id, reason: started.reason, slots: started.slots, note: `Could not start (${started.reason}); the pool allows ${company.config.maxWorkers} workers and ${company.config.maxPerAgent} per agent. Call director_pump when a slot frees, or wait for the automatic pump.` }
+      }
+      // Only a task that actually started is written down: a queued or refused
+      // card has no work to explain, and a goal line for it would be noise.
+      if (company.config.goals?.enabled !== false) {
+        const goalFile = recordGoal(goalRootOf(agent), { subject: task.subject, objective: task.description, taskId: task.id }, company.config.goals?.maxChars)
+        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
       }
       return { queued: false, taskId: task.id, workerId: started.worker.id, childId: started.childId, name: started.name, agent: agent.id, slots: company.availableSlots() }
     },
