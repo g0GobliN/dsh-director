@@ -30,7 +30,8 @@ record, and a merge that cannot happen without a PASS on the exact head commit.
    the worker's claim, then records the result or refuses with the reason on the card.
 5. **Done requires evidence from the current plan's gate.** A card reaches Done only when every
    gate its current plan declares has an evidence record — command, exit code, workspace, worker,
-   time. A report that asserts success is not evidence.
+   time, and the stage round it ran in, so a superseded round cannot close the card. A report that
+   asserts success is not evidence.
 
 ## Consequences
 

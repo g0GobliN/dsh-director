@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
+import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
@@ -557,6 +558,25 @@ export function apply(ctx, config = {}) {
     // fact observed through another handle, so either one matching is enough.
     const mine = spawned && worker?.id && (spawned.workerId === worker.id || (spawned.childId && spawned.childId === worker.id))
     if (!mine) return
+    // The report's evidence is read before its verdict is judged: a PASS is
+    // worth what it can show. The entries are recorded on the card even when
+    // the report is held, so what did run is not lost (issue #22).
+    const evidence = parseEvidence(report, {
+      stage: flow.stage,
+      round: flow.round,
+      // The worker runs in the session's workspace: the child is started without
+      // its own cwd, so it inherits the parent's. Recording the plugin's state
+      // directory here would name a workspace no command ran in.
+      cwd: goalRootOf(parent),
+      workerId: worker?.id ?? null,
+      at: new Date().toISOString(),
+    })
+    const recordedEvidence = [...(Array.isArray(task.evidence) ? task.evidence : []), ...evidence.entries]
+    if (evidence.entries.length > 0) company.updateTask(task.id, { evidence: recordedEvidence }, 'controller')
+    if (evidence.errors.length > 0) {
+      company.logEvent('flow/evidence-invalid', { taskId: task.id, stage: flow.stage, lines: evidence.errors.map(item => item.line) }, 'controller')
+    }
+    const currentStage = Array.isArray(flow.plan?.stages) ? flow.plan.stages.find(item => item?.id === flow.stage) ?? null : null
     const checkStage = flow.stage === 'verify' || flow.stage === 'review'
     // A specialist is registered under whatever id the owner gave it, so the
     // role name is resolved to that agent instead of assumed to be its id.
@@ -591,8 +611,30 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       at: new Date().toISOString(),
     })
-    company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length }, 'controller')
+    company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length, evidence: evidence.entries.length }, 'controller')
     const settle = patch => company.updateTask(task.id, { flow: history, ...patch }, 'controller')
+    // A sentence is not a gate: a PASS advances only when this report recorded
+    // a command that ran and exited 0 for the stage it is closing. The merge
+    // stage is excluded because its own gate is the MERGED commit, not a
+    // verdict; completion checks the review evidence separately below.
+    // A block the reader cannot finish is not evidence either: a PASS whose
+    // bullets are half unreadable waits for a report that says what ran.
+    if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
+      settle({
+        status: 'REVIEW_REQUIRED',
+        blocker: `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`,
+      })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
+      settle({
+        status: 'REVIEW_REQUIRED',
+        blocker: `flow: stage "${flow.stage}" reported PASS without a command that ran, so the card is waiting on evidence`,
+      })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
     if (step.action === 'hold') {
       settle({ status: 'REVIEW_REQUIRED', blocker: `flow held: ${verdict.reason}` })
       void syncKanban(company.getTask(task.id), parent, 'flow')
@@ -607,6 +649,19 @@ export function apply(ctx, config = {}) {
       // A merge-stage report closes the card: the worker named the merge commit
       // after spending the allowance, and nothing follows it.
       if (step.complete) {
+        // Done rests on the review stage's evidence, not on the MERGED sentence:
+        // the last verdict gate before the merge must have recorded a command
+        // that ran, otherwise the card is not closed (issue #22).
+        const reviewed = reviewEvidence(recordedEvidence, flow.plan, flow.round)
+        if (reviewed.length === 0) {
+          settle({
+            status: 'REVIEW_REQUIRED',
+            blocker: 'flow: the review stage recorded no passing evidence, so the card is not closed',
+            flow: { ...history, spawned: null },
+          })
+          void syncKanban(company.getTask(task.id), parent, 'flow')
+          return
+        }
         // A MERGED line is a claim like any other. The allowance is the proof:
         // it only disappears when the guarded shell actually ran the merge, so
         // a fabricated line leaves the token behind and the card stays open.
