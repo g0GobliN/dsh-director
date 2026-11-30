@@ -10,6 +10,17 @@ import { createCompany } from './lib/core.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
+import {
+  agentForStage,
+  flowOf,
+  nextStep,
+  parseVerdict,
+  prUrlOf,
+  recorded,
+  specialistFor,
+  stageBrief,
+  stageSubject,
+} from './lib/flow.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -248,6 +259,7 @@ export function apply(ctx, config = {}) {
     const finished = worker.taskId ? company.getTask(worker.taskId) : null
     const parent = ceoBySession.get(worker.sessionId) ?? null
     if (finished) void syncKanban(finished, parent, 'report')
+    if (finished && parent) void advanceFlow(finished, report, parent, worker)
     selfReview(parent, info.stopReason !== 'completed')
     queueMicrotask(() => {
       void autoPump(worker.sessionId)
@@ -328,6 +340,13 @@ export function apply(ctx, config = {}) {
       })
       company.attachChild(reservation.worker.id, started.childId)
       company.updateTask(task.id, { assignee: `${agent.id}:${started.childId}` }, 'ceo')
+      // Bind the flow stage to the worker that actually runs it, so a report is
+      // only ever consumed by the stage it was spawned for.
+      const running = company.getTask(task.id)
+      if (running?.flow?.enabled) {
+        const spawned = { stage: running.flow.stage, round: running.flow.round, workerId: reservation.worker.id, childId: started.childId }
+        company.updateTask(task.id, { flow: { ...running.flow, spawned } }, 'ceo')
+      }
       company.logEvent('worker/spawned', { model: model.inherited ? 'inherit' : model.options, workerId: reservation.worker.id, agentId: agent.id, taskId: task.id, childId: started.childId }, 'ceo')
       return { queued: false, worker: reservation.worker, childId: started.childId, name: started.name, taskId: task.id }
     } catch (error) {
@@ -349,6 +368,114 @@ export function apply(ctx, config = {}) {
     } catch {
       // The next CEO turn can retry; the task keeps its blocker.
     }
+  }
+
+  /**
+   * One card walks the company flow: implement -> verify -> review. A failing
+   * stage sends the same card back for repair, and the report's verdict line is
+   * the only thing that decides it. Every step is mirrored on the board.
+   */
+  async function advanceFlow(task, report, parent, worker) {
+    if (!task || !parent || task.flow?.enabled !== true) return
+    if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
+    const flow = flowOf(task)
+    // One report advances one stage, once. The card records the worker that was
+    // spawned for the current stage, so a repeated end event for the same worker
+    // is a duplicate to ignore rather than a second result to act on.
+    const spawned = flow.spawned
+    // The claim is the worker that owns this stage; the child id is the same
+    // fact observed through another handle, so either one matching is enough.
+    const mine = spawned && worker?.id && (spawned.workerId === worker.id || (spawned.childId && spawned.childId === worker.id))
+    if (!mine) return
+    const checkStage = flow.stage === 'verify' || flow.stage === 'review'
+    // A specialist is registered under whatever id the owner gave it, so the
+    // role name is resolved to that agent instead of assumed to be its id.
+    const resolve = name => specialistFor(company.listAgents(), name) ?? company.getAgent(name)
+    const checker = checkStage ? resolve(agentForStage(flow.stage))?.id : null
+    const trusted = Boolean(checker) && String(task.assignee ?? '').split(':')[0] === checker
+    // Without a verifier the card cannot ever be trusted, and re-spawning this
+    // stage would loop forever. Stop it where a human can see why.
+    if (checkStage && checker && checker === flow.owner) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: the verifier is the implementer, so this card has no independent check' }, 'controller')
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (checkStage && !checker) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: 'flow: no QA specialist is registered to check this card' }, 'controller')
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    const verdict = parseVerdict(report)
+    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
+    const history = recorded(flow, {
+      stage: flow.stage,
+      verdict: verdict.verdict,
+      action: step.action,
+      findings: verdict.findings,
+      at: new Date().toISOString(),
+    })
+    company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length }, 'controller')
+    const settle = patch => company.updateTask(task.id, { flow: history, ...patch }, 'controller')
+    if (step.action === 'hold') {
+      settle({ status: 'REVIEW_REQUIRED', blocker: `flow held: ${verdict.reason}` })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (step.action === 'blocked') {
+      settle({ status: 'BLOCKED', blocker: step.reason })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    if (step.action === 'merge') {
+      const prUrl = prUrlOf(report) ?? task.prUrl ?? null
+      // Review can only pass a card that points at its pull request. Without one
+      // there is nothing to merge, so the card waits for a human instead of
+      // claiming completion.
+      settle(prUrl
+        ? { status: 'PR_OPEN', prUrl, blocker: null, flow: { ...history, spawned: null } }
+        : { status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
+    const implementing = flow.owner ?? 'coder'
+    const agent = resolve(agentForStage(step.stage, implementing)) ?? resolve(implementing)
+    if (!agent) {
+      settle({ status: 'BLOCKED', blocker: `no specialist registered for the ${step.stage} stage` })
+      return
+    }
+    const next = settle({
+      status: 'PENDING',
+      assignee: agent.id,
+      subject: stageSubject(task.subject, step.stage, step.round),
+      brief: stageBrief(task, step, verdict.findings),
+      findings: verdict.findings,
+      report: null,
+      blocker: null,
+      // Cleared synchronously: a duplicate end event for the worker that just
+      // reported must not find a claim it can match while the next stage starts.
+      flow: { ...history, stage: step.stage, round: step.round, spawned: null },
+    })
+    // The stage records the worker that answers for it, and advanceFlow trusts
+    // only that worker's report. Bind it from the worker that actually started,
+    // and drop a claim that never got one, so a queued or failed start cannot
+    // leave a stale claim behind.
+    const rebind = spawned => {
+      const current = company.getTask(task.id)
+      company.updateTask(task.id, { flow: { ...flowOf(current), spawned } }, 'controller')
+    }
+    try {
+      const started = await startWorker(parent, next, agent, undefined, {})
+      if (started.queued) {
+        // No worker exists yet; the start that finally runs this card rebinds it.
+        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+      } else if (started.worker?.id) {
+        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId })
+      }
+    } catch (error) {
+      company.updateTask(task.id, { status: 'BLOCKED', blocker: `the ${step.stage} stage could not start: ${String(error?.message ?? error)}` }, 'controller')
+      rebind(null)
+    }
+    void syncKanban(company.getTask(task.id), parent, 'flow')
   }
 
   // -------------------------------------------------------------- model tools
@@ -404,6 +531,7 @@ export function apply(ctx, config = {}) {
         acceptance: { type: 'array', items: { type: 'string' }, description: 'Acceptance criteria the report must satisfy.' },
         files: { type: 'array', items: { type: 'string' }, description: 'Files this worker owns. Do not overlap with another running worker.' },
         projectId: { type: 'string', description: 'Project id for project memory (default: default).' },
+        flow: { type: 'boolean', description: 'Run the company flow on this card: after the worker reports, the card advances to verify, then review, and a failing stage sends it back for repair, without further CEO turns. Default false; the chained stages always carry it.' },
       },
       required: ['agent', 'task'],
       additionalProperties: false,
@@ -427,6 +555,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,

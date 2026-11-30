@@ -1,6 +1,6 @@
 {
   "name": "dsh-director",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Director: a CEO-led autonomous engineering company for DeepSeek Harness with a configurable global worker pool, dynamic specialists, task board, memory scopes and a Company Control Center.",
@@ -21,8 +21,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js",
-    "check": "node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js"
+    "test": "node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js test/flow.test.js",
+    "check": "node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js && node --check lib/flow.js && node --check lib/kanban.js"
   },
   "dsh": {
     "bundle": {
