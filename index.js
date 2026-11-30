@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
 import { createImprover } from './lib/improve.js'
-import { createKanbanBridge, parseBoard } from './lib/kanban.js'
+import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
@@ -173,6 +173,13 @@ export function apply(ctx, config = {}) {
       const link = await kanban.syncTask(task)
       if (link?.cardId && link.cardId !== task.kanbanCardId) {
         company.updateTask(task.id, { kanbanCardId: link.cardId }, 'director')
+      }
+      // A card that synced again is no longer broken, so a mirror failure the
+      // task recovered from must not keep claiming the board is stale.
+      const current = company.getTask(task.id)
+      if (current) {
+        const blocker = withoutMirrorBlocker(current.blocker)
+        if (blocker !== current.blocker) company.updateTask(task.id, { blocker }, 'director')
       }
       company.logEvent('kanban/synced', { taskId: task.id, cardId: link?.cardId ?? null, column: link?.column ?? null, reason }, 'director')
       return link
