@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
-import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
+import { measuredEvidence, parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
@@ -26,7 +26,7 @@ import {
   stageBrief,
   stageSubject,
 } from './lib/flow.js'
-import { defaultPlan } from './lib/plan.js'
+import { defaultPlan, verifyCommands } from './lib/plan.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 import { dueForSweep, purgeable } from './lib/retention.js'
@@ -48,6 +48,9 @@ const RAW_SPAWN_TOOLS = new Set([
 ])
 
 const WORKER_NAME = /^[a-z][a-z0-9-]{0,31}$/
+
+/** A stage's verify command gets ten minutes; a gate that hangs is not a pass. */
+const VERIFY_TIMEOUT_MS = 10 * 60 * 1000
 
 function textOf(content) {
   if (!Array.isArray(content)) return ''
@@ -444,6 +447,56 @@ export function apply(ctx, config = {}) {
     return agent?.cwd ?? process.cwd()
   }
 
+  /**
+   * Run one of a stage's declared commands through the host's shell seam — the
+   * same `ctx.tools.execute` path that verifies merges — and read the exit code
+   * the host actually reported. A host that cannot run commands answers
+   * `{ ok: false }`; the caller holds the card instead of letting a claim stand
+   * in for a measurement (issue #34).
+   */
+  async function runVerifyCommand(parent, command, cwd, stageId) {
+    let outcome
+    try {
+      outcome = await ctx.tools.execute({
+        calls: [{
+          type: 'tool-call',
+          id: `director-verify-${randomUUID()}`,
+          name: 'bash',
+          arguments: JSON.stringify({
+            command,
+            ...(cwd ? { workdir: cwd } : {}),
+            timeoutMs: VERIFY_TIMEOUT_MS,
+            description: `Director: verify the ${stageId} stage`,
+          }),
+        }],
+        signal: new AbortController().signal,
+        agent: parent,
+      })
+    } catch (error) {
+      return { ok: false, reason: String(error?.message ?? error) }
+    }
+    const first = outcome?.results?.[0]?.result
+    if (!first || first.isError) return { ok: false, reason: textOf(first?.content) || 'the host returned no result' }
+    let value = first.value
+    // A host may hand back the run as a JSON string instead of an object.
+    if (typeof value === 'string') {
+      try {
+        value = JSON.parse(value)
+      } catch {
+        value = null
+      }
+    }
+    if (!value || typeof value !== 'object') return { ok: false, reason: 'the host reported no run result' }
+    if (!Number.isInteger(value.exitCode)) return { ok: false, reason: 'the host reported no exit code' }
+    return {
+      ok: true,
+      exitCode: value.exitCode,
+      cwd: typeof value.cwd === 'string' ? value.cwd : cwd ?? null,
+      stdout: typeof value.stdout?.text === 'string' ? value.stdout.text : '',
+      stderr: typeof value.stderr?.text === 'string' ? value.stderr.text : '',
+    }
+  }
+
   /** A report that mentions talking on the pull request carries that URL. */
   /**
    * The pull request this report says it spoke on. A comment on another pull
@@ -635,7 +688,7 @@ export function apply(ctx, config = {}) {
       workerId: worker?.id ?? null,
       at: new Date().toISOString(),
     })
-    const recordedEvidence = [...(Array.isArray(task.evidence) ? task.evidence : []), ...evidence.entries]
+    let recordedEvidence = [...(Array.isArray(task.evidence) ? task.evidence : []), ...evidence.entries]
     if (evidence.entries.length > 0) company.updateTask(task.id, { evidence: recordedEvidence }, 'controller')
     if (evidence.errors.length > 0) {
       company.logEvent('flow/evidence-invalid', { taskId: task.id, stage: flow.stage, lines: evidence.errors.map(item => item.line) }, 'controller')
@@ -698,6 +751,62 @@ export function apply(ctx, config = {}) {
       })
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
+    }
+    // A stage that declares commands is measured, not believed: the executor
+    // runs each one and records what the host reported. A stage that declares
+    // none keeps the old behaviour, so only plans that ask for measurement pay
+    // for it (issue #34).
+    const commands = verifyCommands(currentStage)
+    if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && commands.length > 0) {
+      const measured = []
+      const unmeasured = []
+      for (const command of commands) {
+        const run = await runVerifyCommand(parent, command, goalRootOf(parent), flow.stage)
+        if (!run.ok) {
+          unmeasured.push({ command, reason: run.reason })
+          continue
+        }
+        measured.push(measuredEvidence({
+          stage: flow.stage,
+          round: flow.round,
+          command,
+          exitCode: run.exitCode,
+          cwd: run.cwd ?? goalRootOf(parent),
+          workerId: worker?.id ?? null,
+          at: new Date().toISOString(),
+          stdout: run.stdout,
+          stderr: run.stderr,
+        }))
+      }
+      if (measured.length > 0) {
+        recordedEvidence = [...recordedEvidence, ...measured]
+        company.updateTask(task.id, { evidence: recordedEvidence }, 'controller')
+      }
+      for (const item of measured) {
+        company.logEvent('flow/verified', { taskId: task.id, stage: flow.stage, command: item.command, exitCode: item.exitCode, digest: item.digest }, 'controller')
+      }
+      if (unmeasured.length > 0) {
+        settle({
+          status: 'REVIEW_REQUIRED',
+          blocker: `flow: the executor cannot run "${unmeasured[0].command}" on this host, so the stage cannot be verified`,
+        })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      const failed = measured.find(item => item.exitCode !== 0)
+      if (failed) {
+        // The worker may have claimed the same command passed. Then the card is
+        // not just failing a gate: the report contradicts the measurement, and
+        // both the claim and the measured code are on the record.
+        const claimed = evidence.entries.find(item => item?.command === failed.command && item?.stage === flow.stage && item?.round === flow.round)
+        const blocker = claimed?.exitCode === 0
+          ? `flow: the worker reported exit 0 for "${failed.command}" but the executor measured ${failed.exitCode}`
+          : `flow: stage "${flow.stage}" verify command "${failed.command}" exited ${failed.exitCode}`
+        company.logEvent('flow/verify-failed', { taskId: task.id, stage: flow.stage, command: failed.command, exitCode: failed.exitCode, claimed: claimed?.exitCode ?? null }, 'controller')
+        settle({ status: 'REVIEW_REQUIRED', blocker })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
     }
     if (step.action === 'hold') {
       settle({ status: 'REVIEW_REQUIRED', blocker: `flow held: ${verdict.reason}` })

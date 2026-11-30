@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { evidenceFor, parseEvidence, passingEvidence, reviewEvidence } from '../lib/evidence.js'
-import { defaultPlan } from '../lib/plan.js'
+import { evidenceDigest, evidenceFor, measuredEvidence, measuredPassing, parseEvidence, passingEvidence, reviewEvidence } from '../lib/evidence.js'
+import { defaultPlan, validatePlan } from '../lib/plan.js'
 
 const CONTEXT = { stage: 'verify', round: 2, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' }
 
@@ -105,4 +105,87 @@ test('a repair round supersedes the review evidence of the round before it', () 
   assert.deepEqual(reviewEvidence(entries, plan, 1).map(entry => entry.command), ['npm run check', 'pr-check 22'])
   // Without a round the reader sees the whole history, as the unit tests expect.
   assert.equal(reviewEvidence(entries, plan).length, 2)
+})
+
+test('a measured record carries the executor, the command, the exit code and a digest', () => {
+  const record = measuredEvidence({
+    stage: 'implement',
+    round: 1,
+    command: 'npm test',
+    exitCode: 0,
+    cwd: '/work/repo',
+    workerId: 'coder:child-2',
+    at: '2026-12-01T00:00:00.000Z',
+    stdout: 'ok 12 - the suite\n',
+    stderr: 'a warning\n',
+  })
+  assert.deepEqual(record, {
+    stage: 'implement',
+    round: 1,
+    command: 'npm test',
+    exitCode: 0,
+    cwd: '/work/repo',
+    workerId: 'coder:child-2',
+    at: '2026-12-01T00:00:00.000Z',
+    source: 'executor',
+    digest: evidenceDigest('ok 12 - the suite\n', 'a warning\n'),
+  })
+  assert.match(record.digest, /^[0-9a-f]{64}$/)
+})
+
+test('the digest covers both streams, truncated to 20 KB each, so it never grows with the log', () => {
+  const edge = 20 * 1024
+  // Output past the ceiling does not change the digest; output before it does.
+  assert.equal(evidenceDigest('a'.repeat(edge), ''), evidenceDigest('a'.repeat(edge + 5000), ''))
+  assert.equal(evidenceDigest('', 'b'.repeat(edge)), evidenceDigest('', 'b'.repeat(edge + 5000)))
+  assert.notEqual(evidenceDigest('a'.repeat(edge), ''), evidenceDigest('c'.repeat(edge), ''))
+  // Streams are hashed in order, so swapping them is a different run.
+  assert.notEqual(evidenceDigest('out', 'err'), evidenceDigest('err', 'out'))
+})
+
+test('only the executor can satisfy a stage: a claim never counts as a measurement', () => {
+  const claimed = { stage: 'implement', round: 1, command: 'npm test', exitCode: 0, cwd: '/work/repo', workerId: 'coder:1', at: '2026-12-01T00:00:00.000Z' }
+  const measured = measuredEvidence({ stage: 'implement', round: 1, command: 'npm test', exitCode: 0, cwd: '/work/repo', workerId: 'coder:1', at: '2026-12-01T00:00:00.000Z', stdout: 'ok' })
+  const failed = measuredEvidence({ stage: 'implement', round: 1, command: 'npm test', exitCode: 1, cwd: '/work/repo', workerId: 'coder:1', at: '2026-12-01T00:00:00.000Z' })
+  assert.deepEqual(passingEvidence([claimed, measured]), [claimed, measured])
+  assert.deepEqual(measuredPassing([claimed, measured]), [measured])
+  assert.deepEqual(measuredPassing([claimed, failed]), [])
+  assert.deepEqual(measuredPassing([failed]), [])
+})
+
+test('the default plan measures the work stages and leaves the check stages unmeasured', () => {
+  const plan = defaultPlan()
+  const stage = id => plan.stages.find(item => item.id === id)
+  assert.deepEqual(stage('implement').verify, ['npm test'])
+  assert.deepEqual(stage('repair').verify, ['npm test'])
+  assert.deepEqual(stage('verify').verify, [])
+  assert.deepEqual(stage('review').verify, [])
+  assert.equal(validatePlan(plan).ok, true)
+})
+
+test('a verify list of the wrong shape is refused and names the stage', () => {
+  const refused = verify => validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify }] })
+  for (const [value, pattern] of [
+    [['npm test', ''], /stage 'implement' verify command at position 1 is empty/],
+    [['npm test', '   '], /stage 'implement' verify command at position 1 is empty/],
+    [['npm test', 42], /stage 'implement' verify command at position 1 is not a string/],
+    [Array.from({ length: 9 }, (_, index) => `make target-${index}`), /stage 'implement' lists 9 verify commands; at most 8 are allowed/],
+    [['x'.repeat(300)], /stage 'implement' verify command at position 0 is 300 characters long/],
+    ['npm test', /stage 'implement' has verify commands that are not an array/],
+  ]) {
+    const result = refused(value)
+    assert.equal(result.ok, false)
+    assert.ok(result.errors.some(message => pattern.test(message)), `expected ${pattern} in ${JSON.stringify(result.errors)}`)
+  }
+  // The boundary shape is accepted: eight commands, each shorter than 300.
+  assert.equal(refused(Array.from({ length: 8 }, (_, index) => `make target-${index}`)).ok, true)
+  assert.equal(refused(['x'.repeat(299)]).ok, true)
+  // A stage that omits verify entirely keeps the old behaviour.
+  assert.equal(validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report' }] }).ok, true)
+})
+
+test('a measured record without a command or an integer exit code is refused', () => {
+  assert.throws(() => measuredEvidence({ exitCode: 0 }), /needs the command/)
+  assert.throws(() => measuredEvidence({ command: 'npm test' }), /integer exit code/)
+  assert.throws(() => measuredEvidence({ command: 'npm test', exitCode: '0' }), /integer exit code/)
 })

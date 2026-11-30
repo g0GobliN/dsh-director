@@ -18,6 +18,20 @@ after(() => {
   for (const home of homes) rmSync(home, { recursive: true, force: true })
 })
 
+/** The exit code the fake host reports for a verify command. */
+function bashExitFor(command, options) {
+  const configured = options.bashExit
+  if (typeof configured === 'function') return configured(command)
+  return Number.isInteger(configured) ? configured : 0
+}
+
+/** The stdout the fake host reports for a verify command. */
+function bashOutputFor(command, options) {
+  const configured = options.bashOutput
+  if (typeof configured === 'function') return configured(command)
+  return typeof configured === 'string' ? configured : ''
+}
+
 function harness(options = {}) {
   const home = mkdtempSync(join(tmpdir(), 'director-plugin-'))
   homes.push(home)
@@ -66,12 +80,40 @@ function harness(options = {}) {
             if (call.name === 'bash') {
               state.merges ??= []
               state.merges.push(args.command)
+              // `gh` reads the pull request; every other command is a stage's
+              // verify command, and the executor reads the exit code the host
+              // actually reported.
+              const ghCommand = /^\s*gh\b/.test(args.command)
               // A host whose shell is unavailable answers an error, not empty
               // output: the caller must tell "nobody spoke" from "could not ask".
-              if (failTools.has('bash')) return { callId: call.id, result: { isError: true, content: [{ type: 'text', text: 'gh is unavailable' }] } }
+              // `options.ghUnavailable` models the narrower case: the shell runs
+              // but the GitHub CLI does not.
+              if (failTools.has('bash') || (ghCommand && options.ghUnavailable === true)) {
+                return { callId: call.id, result: { isError: true, content: [{ type: 'text', text: 'gh is unavailable' }] } }
+              }
+              if (ghCommand) {
+                return {
+                  callId: call.id,
+                  result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', headRefOid: 'ab'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
+                }
+              }
               return {
                 callId: call.id,
-                result: { isError: false, value: JSON.stringify(state.gh ?? { state: 'MERGED', headRefOid: 'ab'.repeat(20), mergeCommit: { oid: 'cd'.repeat(20) } }), content: [] },
+                result: {
+                  isError: false,
+                  value: {
+                    kind: 'foreground',
+                    cwd: workspace,
+                    exitCode: bashExitFor(args.command, options),
+                    signal: null,
+                    timedOut: false,
+                    aborted: false,
+                    timeoutMs: args.timeoutMs ?? null,
+                    stdout: { text: bashOutputFor(args.command, options), truncated: false },
+                    stderr: { text: '', truncated: false },
+                  },
+                  content: [],
+                },
               }
             }
             return {
@@ -637,17 +679,99 @@ test('a PASS that names the command it ran advances the card and records the evi
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
   const task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
   assert.equal(task.flow.stage, 'verify')
-  // One entry per command, each stamped with the stage that ran it, the
-  // workspace it ran in, the worker and when it was reported.
-  assert.deepEqual(task.evidence.map(entry => [entry.stage, entry.round, entry.command, entry.exitCode]), [
+  // One entry per claimed command, each stamped with the stage that ran it,
+  // the workspace it ran in, the worker and when it was reported.
+  const claimed = task.evidence.filter(entry => entry.source !== 'executor')
+  assert.deepEqual(claimed.map(entry => [entry.stage, entry.round, entry.command, entry.exitCode]), [
     ['implement', 1, 'npm test', 0],
     ['implement', 1, 'npm run check', 0],
   ])
-  for (const entry of task.evidence) {
+  for (const entry of claimed) {
     assert.equal(entry.cwd, workspace)
     assert.equal(typeof entry.workerId, 'string')
     assert.match(entry.at, /^\d{4}-\d{2}-\d{2}T/)
   }
+  // The stage declares `npm test`, so the executor ran it itself. The measured
+  // record carries the host's exit code and a digest of what it printed.
+  const measured = task.evidence.filter(entry => entry.source === 'executor')
+  assert.deepEqual(measured.map(entry => [entry.stage, entry.round, entry.command, entry.exitCode]), [
+    ['implement', 1, 'npm test', 0],
+  ])
+  assert.match(measured[0].cwd, /director-workspace-/)
+  assert.match(measured[0].at, /^\d{4}-\d{2}-\d{2}T/)
+  assert.equal(measured[0].workerId, measured[0].workerId ?? null)
+  assert.match(measured[0].digest, /^[0-9a-f]{64}$/)
+})
+
+test('a measured non-zero verify command holds the card and names the stage and command', async () => {
+  const { state } = harness({ bashExit: 1 })
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-verify-failed')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  // The claim names a different command than the stage declares, so the card
+  // is held by the measurement rather than by a contradiction.
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm run check` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
+  const held = await waitFor(taskNow, now => /verify command/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.flow.stage, 'implement')
+  assert.equal(held.status, 'REVIEW_REQUIRED')
+  assert.equal(held.blocker, 'flow: stage "implement" verify command "npm test" exited 1')
+  const measured = held.evidence.filter(entry => entry.source === 'executor')
+  assert.deepEqual(measured.map(entry => [entry.command, entry.exitCode]), [['npm test', 1]])
+})
+
+test('a worker claim the executor measured differently holds the card and records both', async () => {
+  const { state } = harness({ bashExit: 1 })
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-verify-contradicted')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
+  const held = await waitFor(taskNow, now => /the executor measured/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.status, 'REVIEW_REQUIRED')
+  assert.equal(held.blocker, 'flow: the worker reported exit 0 for "npm test" but the executor measured 1')
+  // BOTH remain on the record: the claim is what the worker said, the measured
+  // entry is what the host saw, and the disagreement is the finding.
+  assert.deepEqual(held.evidence.map(entry => [entry.source ?? 'worker', entry.command, entry.exitCode]), [
+    ['worker', 'npm test', 0],
+    ['executor', 'npm test', 1],
+  ])
+})
+
+test('a host that cannot run the verify command holds instead of advancing on a claim', async () => {
+  const { state } = harness({ failTools: ['bash'] })
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-verify-noshell')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  // The claim is well-formed and reports exit 0; a host that cannot run the
+  // command still must not let that sentence advance the card.
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
+  const held = await waitFor(taskNow, now => /cannot run/.test(now.blocker ?? ''), 'the held card')
+  assert.equal(held.flow.stage, 'implement')
+  assert.equal(held.status, 'REVIEW_REQUIRED')
+  assert.equal(held.blocker, 'flow: the executor cannot run "npm test" on this host, so the stage cannot be verified')
+  assert.equal(held.evidence.some(entry => entry.source === 'executor'), false)
+})
+
+test('a stage that declares no verify commands keeps the claim-only behaviour', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-verify-unmeasured')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  // The verify stage of the default plan declares no commands: its PASS moves
+  // the card on its claimed evidence, exactly as it did before measurement.
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  assert.equal(task.flow.stage, 'review')
+  assert.equal(task.evidence.some(entry => entry.source === 'executor' && entry.stage === 'verify'), false)
+  assert.equal(task.evidence.some(entry => entry.source === 'executor' && entry.stage === 'implement'), true)
 })
 
 test('a PASS with no command that ran holds the card and names the stage', async () => {
@@ -784,7 +908,8 @@ test('a comment GitHub reports on the pull request unblocks a card with no recor
 })
 
 test('a failed pull-request lookup blocks on the lookup, not on silence', async () => {
-  const { state } = harness({ failTools: ['bash'] })
+  // The shell still runs the stage's verify command; only `gh` is unavailable.
+  const { state } = harness({ ghUnavailable: true })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-voice-unverifiable')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })

@@ -26,15 +26,17 @@ test('the default plan is implement, verify, repair, review and merge in that or
 
 test('the default plan carries the stage shape and today\'s gates', () => {
   const [implement, verify, repair, review, merge] = defaultPlan().stages
-  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false })
-  assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false })
-  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true })
-  assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false })
+  // The work stages declare the suite the executor runs itself; the check
+  // stages judge a report and declare nothing to measure (issue #34).
+  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] })
+  assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
+  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] })
+  assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
   assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'merge' })
 })
 
 test('STAGE_SHAPE documents the fields, roles and gates', () => {
-  assert.deepEqual(STAGE_SHAPE.fields, ['id', 'role', 'gate', 'runsAfterFailure'])
+  assert.deepEqual(STAGE_SHAPE.fields, ['id', 'role', 'gate', 'runsAfterFailure', 'verify'])
   assert.deepEqual(STAGE_SHAPE.roles, ['coder', 'qa'])
   assert.deepEqual(STAGE_SHAPE.gates, ['report', 'verdict', 'merge'])
   assert.ok(Object.isFrozen(STAGE_SHAPE))

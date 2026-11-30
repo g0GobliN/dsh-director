@@ -41,8 +41,11 @@ record, and a merge that cannot happen without a PASS on the exact head commit.
   that is recorded rather than a silent pass.
 - A plan that is edited badly produces bad work — the record shows it, and the fix is a plan
   revision, not a code change.
-- Evidence is a claim about a run, auditable through the worker's session; the executor records
-  it and refuses Done without it, but does not re-run gates itself.
+- Evidence is both a claim and a measurement. A worker's `EVIDENCE:` block is the claim,
+  auditable through its session; when a plan stage declares `verify` commands the executor runs
+  those commands itself through the host shell and records the real exit code and output digest.
+  A measured record is what advances the stage, and a claim that disagrees with it holds the
+  card. Stages that declare no commands keep the claim-only behaviour.
 - The flow engine is not deleted: it becomes the executor of the default plan template, so the
   behaviour already covered by tests stays covered.
 
