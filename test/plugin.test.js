@@ -555,7 +555,7 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   task = await taskNow()
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(task.flow.stage, 'merge')
   assert.match(task.assignee, /^coder/)
@@ -604,7 +604,7 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
   assert.equal(task.flow.stage, 'review')
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.equal(mergeStage.flow.stage, 'merge')
   assert.equal(mergeStage.status, 'RUNNING')
@@ -633,7 +633,7 @@ test('a merge the remote never recorded is held, not completed', async () => {
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The command was admitted (the claim exists) but GitHub still shows it open.
@@ -653,7 +653,7 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   state.gh = { state: 'MERGED', mergeCommit: { oid: 'ef'.repeat(20) } }
@@ -669,7 +669,7 @@ test('a merge from a different head than the reviewed one is held', async () => 
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   claimAllowance({ dir: home, command: 'gh pr merge 99 --squash --delete-branch --match-head-commit abababababababababababababababababababab' })
   // The pull request merged from a newer head than the one that was reviewed.
@@ -688,7 +688,7 @@ test('a MERGED line for a pull request GitHub never merged does not complete the
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   // The guard admitted a merge command, but GitHub still shows the pull
   // request open: the MERGED line is the worker's claim, not a merge.
@@ -705,7 +705,7 @@ test('a trusted review pass that names no head commit blocks the card instead of
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const { task: reviewed, taskNow, report, checkerOf } = await walkToReview(state, started)
 
-  report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nDIRECTOR-VERDICT: PASS')
   const task = await waitFor(taskNow, now => now.status === 'BLOCKED', 'the blocked card')
   assert.equal(task.status, 'BLOCKED')
   assert.match(task.blocker, /names no head commit/)

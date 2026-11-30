@@ -25,6 +25,7 @@ import {
 } from './lib/flow.js'
 import { defaultPlan } from './lib/plan.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
+import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -372,12 +373,29 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /** The workspace a worker reports against: its own cwd, else ours. */
+  function goalRootOf(agent) {
+    return agent?.cwd ?? process.cwd()
+  }
+
+  /** A report that mentions talking on the pull request carries that URL. */
+  function prCommentOf(report) {
+    const match = String(report ?? '').match(/^[ \t>*_`~-]*PR-COMMENT:[ \t]*(https:\/\/\S+)/im)
+    return match ? match[1] : null
+  }
+
   async function startWorker(parentAgent, task, agent, signal, override) {
     const subagents = ctx.subagents
     // The automatic pump needs a parent agent for later spawns even when the
     // session-start hook has not run yet (tests, resumed processes).
     if (!ceoBySession.has(sessionIdOf(parentAgent))) ceoBySession.set(sessionIdOf(parentAgent), parentAgent)
     if (!subagents) throw new Error('the subagent service is unavailable; cannot start workers')
+    // Nothing runs before the workspace can show what it is trying to achieve.
+    if (company.config.goals?.enabled !== false) {
+      const root = goalRootOf(agent)
+      excludeGoals(root)
+      ensureGoalFile(root)
+    }
     const model = resolveModel(agent, override)
     if (model.problem) throw new Error(model.problem)
     // One spawn owns the task. A second Company over the same home (or a second
@@ -629,6 +647,14 @@ export function apply(ctx, config = {}) {
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
+      // A change that was never explained on the pull request is not ready to
+      // merge: the reviewer has to hear what moved and why.
+      const said = prCommentOf(report) ?? task.prComment ?? null
+      if (!said) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but no pull-request comment was recorded, so the change was never explained to the reviewer', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
       const allowance = allowMerge({ dir: company.dir.root, prUrl, headSha })
       if (!allowance.ok) {
         settle({ status: 'BLOCKED', blocker: `flow: ${allowance.reason}`, flow: { ...history, spawned: null } })
@@ -653,6 +679,7 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
+      ...(prCommentOf(report) ? { prComment: prCommentOf(report) } : {}),
       ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
@@ -772,6 +799,13 @@ export function apply(ctx, config = {}) {
         status: 'PENDING',
         ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: defaultPlan(), planErrors: [], spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
+      // The goal file is the workspace's own record of what it is chasing; the
+      // task is appended there before the worker runs, so a later session can
+      // see the intent even if the card is gone.
+      if (company.config.goals?.enabled !== false) {
+        const goalFile = recordGoal(goalRootOf(agent), { subject: task.subject, objective: task.description, taskId: task.id })
+        if (goalFile) company.updateTask(task.id, { goalFile }, 'controller')
+      }
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,
         model: args.model,
