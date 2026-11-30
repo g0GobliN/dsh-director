@@ -56,6 +56,8 @@ A task whose worker crashed mid-run stays `QUEUED` after recovery; its previous 
 
 - Duplicates mean the bridge could not read back the card id: `kanbanCardId` would stay empty and the next sync would add another card. Check the `kanban/synced` event for `"cardId": null`. The id is parsed from the installed kanban tool's text answer; if that release changed its formatting, fix `cardIdOf` in `lib/kanban.js`.
 - Missing cards with `kanban/failed` events mean the board rejected the call — usually a missing permission in the kanban plugin or a board that does not accept the configured column. Read the event's `error` field, fix it, then run `director_kanban { action: 'sync' }`.
+- A thrown call (host timeout, a dropped connection) is retried once, 250 ms later. A deterministic refusal — the tool answering `{ "error": "…" }` — is not retried: the host has already decided, and a second identical call cannot change the answer. That rule lives in `mirrorCall` in `lib/kanban.js`; `mirrorRetryDelayMs` exists only so tests can drop the wait.
+- When both attempts fail, the task gets `blocker: "kanban-mirror"` and one `kanban/failed` event is logged. Fix the cause, clear the blocker, then sync again. A mirror failure no longer lives only in the event stream.
 - Director never writes the kanban plugin's own board file. If the board is corrupt, repair it in the kanban plugin; Director will pick it up on the next sync.
 - `no live agent has opened a Director turn yet` from the Kanban tab means the process has not seen a session turn since start; open a session, then retry.
 
@@ -68,6 +70,43 @@ Proposals that change a specialist or company settings wait for a decision by de
 ## Stale workers
 
 `director_status` returns `staleWorkers`: reservations whose heartbeat is older than `staleAfterMs` (default five minutes). They are reported, not automatically freed, because killing an agent that is merely slow is worse than waiting. If the child session is genuinely gone, release the slot by finishing or cancelling the task; the next spawn will take the freed slot.
+
+## The worker cap was exceeded
+
+`maxWorkers` is enforced inside the plugin by `lib/core.js`; nothing outside Director knows how many workers a burst may start. On one Hermes machine a restart storm started nine workers within ten seconds while the configured cap was two, because several sessions resumed at once and each process saw only its own snapshot of `workers.json`.
+
+`scripts/guard.mjs` is an opt-in, read-only observer for that gap:
+
+```
+node scripts/guard.mjs                  # one check of ~/.dsh/director
+node scripts/guard.mjs --home /path     # check another state home
+node scripts/guard.mjs --interval 5000  # keep checking every five seconds
+```
+
+It prints one line — `ok running=N max=M queued=Q`, `WARN over-cap running=N max=M`, or `unknown <reason>` — and sends a desktop notification through `notify-send` when that tool is installed. One-shot mode exits 0 normally, 2 when over capacity, and 0 when the state cannot be read; loop mode keeps running until it is signalled. It never writes state, never spawns, never dispatches and never kills anything: a human, or the supervisor of the unit below, decides what to do. That is deliberate — an external killer would race the plugin's own admission path.
+
+A systemd user unit:
+
+```
+[Unit]
+Description=Director capacity guard
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/node /path/to/dsh-director/scripts/guard.mjs --interval 5000
+Restart=always
+
+[Install]
+WantedBy=default.target
+```
+
+A cron entry, every five seconds inside each minute:
+
+```
+* * * * * timeout 55 node /path/to/dsh-director/scripts/guard.mjs --interval 5000
+```
+
+The package installs no daemon, no systemd unit and no cron entry. Both examples are things you add yourself; without them nothing runs in the background.
 
 ## Reports are missing from a task
 
@@ -100,10 +139,13 @@ Every update snapshots the previous object under `$DSH_HOME/director/agents/hist
 
 ```
 cd /path/to/dsh-director
-node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js
+node --check index.js && node --check client.js && node --check lib/core.js && node --check lib/prompt.js && node --check scripts/guard.mjs
 node --test test/core.test.js test/plugin.test.js test/client.test.js test/kanban.test.js test/improve.test.js
+node --test test/guard.test.js
 ```
 
 Pass the files explicitly; `node --test test/` fails on Node 24 with `Cannot find module .../test`.
+
+The guard test spawns `scripts/guard.mjs` against a temporary state home and compares the directory before and after, so it also proves the script writes nothing.
 
 The tests never touch `$DSH_HOME/director`: each harness test builds its own temporary home and removes it afterwards.
