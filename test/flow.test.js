@@ -64,8 +64,10 @@ test('a pass from the implementing side is checked, never merged', () => {
   assert.match(step.reason, /implementing side/)
 })
 
-test('a repair pass returns to the check it repairs, keeping the round', () => {
-  assert.deepEqual(nextStep({ stage: 'repair', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 2 })
+test('a repair pass returns to the check it repairs and counts the round', () => {
+  // Counting here is what bounds the loop: a repair that passes but is failed
+  // again must reach maxRounds instead of cycling at the same attempt.
+  assert.deepEqual(nextStep({ stage: 'repair', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 3 })
 })
 
 test('a failing stage spawns the plan repair stage and counts the round', () => {
@@ -105,7 +107,7 @@ test('a custom plan drives the chain instead of the built-in stage ids', () => {
   }
   assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 1 })
   assert.deepEqual(nextStep({ stage: 'check', verdict: 'fail', plan }), { action: 'spawn', stage: 'fix', round: 2 })
-  assert.deepEqual(nextStep({ stage: 'fix', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'fix', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 2 })
   assert.deepEqual(nextStep({ stage: 'check', verdict: 'pass', trusted: true, plan }), { action: 'merge', stage: 'merge', round: 1 })
 })
 

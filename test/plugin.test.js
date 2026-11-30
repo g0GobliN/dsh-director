@@ -524,7 +524,7 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, exec)
   assert.equal(started.queued, false)
 
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -580,7 +580,7 @@ const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.st
 // Walk a flow card from spawn to a trusted review PASS, then hand back the task
 // as the review stage left it. Shared by the merge tests below.
 async function walkToReview(state, started) {
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -698,7 +698,7 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true }, exec)
   assert.equal(queuedFlow.queued, true)
 
-  const settle = () => new Promise(resolve => setTimeout(resolve, 40))
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 40)); await new Promise(resolve => setImmediate(resolve)) }
   state.handlers.get('subagent/end')({ id: blockerA.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'one done' }] })
   await settle()
 

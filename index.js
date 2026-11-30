@@ -558,7 +558,10 @@ export function apply(ctx, config = {}) {
           void syncKanban(company.getTask(task.id), parent, 'flow')
           return
         }
-        // The claim says a guarded merge ran; GitHub says whether it landed.
+        // GitHub says whether the merge landed, and at which commit. The
+        // reviewed head is enforced server-side by `--match-head-commit`: gh
+        // refuses the merge if the pull request's head moved after the review,
+        // so the pinned head cannot be bypassed here.
         const verified = await verifyMerged(parent, mergedPr, mergedSha)
         if (!verified.ok) {
           settle({
