@@ -650,6 +650,28 @@ test('a comment the implementer posted on the pull request carries the card to m
   assert.equal(mergeStage.flow.stage, 'merge')
 })
 
+test('a comment GitHub reports on the pull request unblocks a card with no record', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-voice-github')
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
+  const checkerOf = task => task.assignee.split(':')[1]
+
+  // Nobody echoed the comment in a report, and the record is empty — but the
+  // pull request does carry the discussion, so the card is not falsely blocked.
+  report(started.childId, 'Implemented.\n\nDIRECTOR-VERDICT: PASS')
+  let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
+  report(checkerOf(task), 'Re-ran the tests: green.\n\nDIRECTOR-VERDICT: PASS')
+  task = await waitFor(taskNow, atStage('review'), 'the review stage')
+  state.gh = { comments: [{ url: 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42' }] }
+  report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\n\nDIRECTOR-VERDICT: PASS')
+  const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
+  assert.equal(mergeStage.flow.stage, 'merge')
+  assert.equal(mergeStage.prComment, 'https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-42')
+})
+
 test('a comment on another pull request does not satisfy the merge gate', async () => {
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
