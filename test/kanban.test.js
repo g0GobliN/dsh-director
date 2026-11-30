@@ -256,3 +256,20 @@ test('a card with a pull request sits in in PR even while a repair runs', async 
   assert.ok(inPr, 'the in PR column exists')
   assert.equal([...state.cards.values()][0].columnId, inPr.id)
 })
+
+test('a terminal or parked card with a pull request keeps its own column', async () => {
+  for (const [status, column] of [['FAILED', 'Cancelled'], ['PENDING', 'Todo']]) {
+    const { state, call } = fakeBoard({})
+    const bridge = createKanbanBridge({ call })
+    const result = await bridge.syncTask({
+      id: `task_${status}`,
+      subject: `Card ${status}`,
+      status,
+      prUrl: 'https://github.com/g0GobliN/dsh-director/pull/98',
+    })
+    assert.equal(result.column, column, `${status} stays in ${column}`)
+    const target = state.columns.find(item => item.title === column)
+    assert.ok(target, `the ${column} column exists`)
+    assert.equal([...state.cards.values()][0].columnId, target.id)
+  }
+})
