@@ -12,6 +12,7 @@ import {
   stageSubject,
   STAGES,
 } from '../lib/flow.js'
+import { defaultPlan } from '../lib/plan.js'
 
 const PASS = 'Did the work.\n\nDIRECTOR-VERDICT: PASS'
 const FAIL = 'Found two problems.\n\nFINDINGS:\n- a.mjs:12 reads a stale cache\n- b.mjs:4 tests the wrong branch\n\nDIRECTOR-VERDICT: FAIL'
@@ -44,10 +45,16 @@ test('a failure with no findings is reported as such', () => {
   assert.match(parseVerdict('DIRECTOR-VERDICT: FAIL').reason, /without naming a finding/)
 })
 
-test('implementation advances to verification, verification to review, review to merge', () => {
+test('the plan drives the chain: implementation passes to verification, verification to review', () => {
   assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 1 })
   assert.deepEqual(nextStep({ stage: 'verify', verdict: 'pass', round: 1, maxRounds: 3, trusted: true }), { action: 'spawn', stage: 'review', round: 1 })
-  assert.deepEqual(nextStep({ stage: 'review', verdict: 'pass', round: 2, maxRounds: 3, trusted: true }), { action: 'merge', stage: 'review', round: 2 })
+})
+
+test('a trusted review pass whose next stage is merge returns the merge action', () => {
+  assert.deepEqual(
+    nextStep({ stage: 'review', verdict: 'pass', round: 2, maxRounds: 3, trusted: true }),
+    { action: 'merge', stage: 'merge', round: 2 },
+  )
 })
 
 test('a pass from the implementing side is checked, never merged', () => {
@@ -57,11 +64,11 @@ test('a pass from the implementing side is checked, never merged', () => {
   assert.match(step.reason, /implementing side/)
 })
 
-test('a repair pass re-verifies instead of merging', () => {
+test('a repair pass returns to the check it repairs, keeping the round', () => {
   assert.deepEqual(nextStep({ stage: 'repair', verdict: 'pass', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'verify', round: 2 })
 })
 
-test('a failing stage goes back to repair and counts the round', () => {
+test('a failing stage spawns the plan repair stage and counts the round', () => {
   assert.deepEqual(nextStep({ stage: 'implement', verdict: 'fail', round: 1, maxRounds: 3 }), { action: 'spawn', stage: 'repair', round: 2 })
   assert.deepEqual(nextStep({ stage: 'verify', verdict: 'fail', round: 2, maxRounds: 3 }), { action: 'spawn', stage: 'repair', round: 3 })
 })
@@ -69,11 +76,59 @@ test('a failing stage goes back to repair and counts the round', () => {
 test('the flow stops after the last round instead of looping forever', () => {
   const step = nextStep({ stage: 'review', verdict: 'fail', round: 3, maxRounds: 3 })
   assert.equal(step.action, 'blocked')
-  assert.match(step.reason, /3 round/)
+  assert.equal(step.stage, 'review')
+  assert.match(step.reason, /still failing after 3 round\(s\)/)
 })
 
 test('a missing verdict holds instead of advancing', () => {
   assert.equal(nextStep({ stage: 'implement', verdict: null, round: 1, maxRounds: 3 }).action, 'hold')
+})
+
+test('the merge stage completes on its MERGED line and holds without one', () => {
+  assert.deepEqual(
+    nextStep({ stage: 'merge', merged: 'abc1234' }),
+    { action: 'merge', stage: 'merge', round: 1, complete: true, merged: 'abc1234' },
+  )
+  const held = nextStep({ stage: 'merge', merged: null })
+  assert.equal(held.action, 'hold')
+  assert.match(held.reason, /MERGED/)
+})
+
+test('a custom plan drives the chain instead of the built-in stage ids', () => {
+  const plan = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
+      { id: 'check', role: 'qa', gate: 'verdict', runsAfterFailure: false },
+      { id: 'fix', role: 'coder', gate: 'report', runsAfterFailure: true },
+      { id: 'merge', role: 'coder', gate: 'report' },
+    ],
+  }
+  assert.deepEqual(nextStep({ stage: 'implement', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'check', verdict: 'fail', plan }), { action: 'spawn', stage: 'fix', round: 2 })
+  assert.deepEqual(nextStep({ stage: 'fix', verdict: 'pass', plan }), { action: 'spawn', stage: 'check', round: 1 })
+  assert.deepEqual(nextStep({ stage: 'check', verdict: 'pass', trusted: true, plan }), { action: 'merge', stage: 'merge', round: 1 })
+})
+
+test('an invalid plan falls back to the default plan and records why', () => {
+  const flow = flowOf({ flow: { stage: 'verify', round: 2, plan: { stages: [{ id: 'Verify', role: 'qa', gate: 'verdict' }] } } })
+  assert.deepEqual(flow.plan, defaultPlan())
+  assert.ok(Array.isArray(flow.planErrors) && flow.planErrors.length > 0)
+  assert.match(flow.planErrors.join('\n'), /lowercase slug/)
+  const step = nextStep({ stage: 'implement', verdict: 'pass', plan: flow.plan })
+  assert.deepEqual(step, { action: 'spawn', stage: 'verify', round: 1 })
+})
+
+test('a valid plan is kept as given', () => {
+  const plan = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false },
+      { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false },
+      { id: 'merge', role: 'coder', gate: 'report' },
+    ],
+  }
+  const flow = flowOf({ flow: { plan } })
+  assert.deepEqual(flow.plan, plan)
+  assert.deepEqual(flow.planErrors, [])
 })
 
 test('unknown stages and rounds fall back to safe defaults', () => {

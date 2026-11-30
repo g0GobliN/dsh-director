@@ -13,6 +13,8 @@ import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
   flowOf,
+  headShaOf,
+  mergeShaOf,
   nextStep,
   parseVerdict,
   prUrlOf,
@@ -21,6 +23,8 @@ import {
   stageBrief,
   stageSubject,
 } from './lib/flow.js'
+import { defaultPlan } from './lib/plan.js'
+import { allowMerge, prNumberOf, takeAllowance } from './lib/release.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -477,7 +481,9 @@ export function apply(ctx, config = {}) {
       return
     }
     const verdict = parseVerdict(report)
-    const step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted })
+    // The merge stage has no verdict line: its evidence is the MERGED commit.
+    const merged = flow.stage === 'merge' ? mergeShaOf(report) : null
+    let step = nextStep({ stage: flow.stage, verdict: verdict.verdict, round: flow.round, maxRounds: flow.maxRounds, trusted, plan: flow.plan, merged })
     const history = recorded(flow, {
       stage: flow.stage,
       verdict: verdict.verdict,
@@ -498,15 +504,42 @@ export function apply(ctx, config = {}) {
       return
     }
     if (step.action === 'merge') {
+      // A merge-stage report closes the card: the worker named the merge commit
+      // after spending the allowance, and nothing follows it.
+      if (step.complete) {
+        settle({
+          status: 'COMPLETED',
+          prUrl: prUrlOf(report) ?? task.prUrl ?? null,
+          mergeCommit: step.merged,
+          blocker: null,
+          flow: { ...history, spawned: null },
+        })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      // Review can only pass a card that pins both its pull request and the
+      // head commit it reviewed; the allowance binds the shell to that head.
       const prUrl = prUrlOf(report) ?? task.prUrl ?? null
-      // Review can only pass a card that points at its pull request. Without one
-      // there is nothing to merge, so the card waits for a human instead of
-      // claiming completion.
-      settle(prUrl
-        ? { status: 'PR_OPEN', prUrl, blocker: null, flow: { ...history, spawned: null } }
-        : { status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
-      void syncKanban(company.getTask(task.id), parent, 'flow')
-      return
+      if (!prUrl) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no pull request', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      const headSha = headShaOf(report)
+      if (!headSha) {
+        settle({ status: 'BLOCKED', blocker: 'flow: the review passed but the report names no head commit', flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      const allowance = allowMerge({ dir: company.dir.root, prUrl, headSha })
+      if (!allowance.ok) {
+        settle({ status: 'BLOCKED', blocker: `flow: ${allowance.reason}`, flow: { ...history, spawned: null } })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      // The merge stage runs through the same worker path as any other stage;
+      // its brief tells it to re-check the pinned head before merging.
+      step = { ...step, pr: prNumberOf(prUrl), prUrl, headSha }
     }
     const implementing = flow.owner ?? 'coder'
     const agent = resolve(agentForStage(step.stage, implementing)) ?? resolve(implementing)
@@ -522,6 +555,7 @@ export function apply(ctx, config = {}) {
       findings: verdict.findings,
       report: null,
       blocker: null,
+      ...(step.prUrl ? { prUrl: step.prUrl } : {}),
       // Cleared synchronously: a duplicate end event for the worker that just
       // reported must not find a claim it can match while the next stage starts.
       flow: { ...history, stage: step.stage, round: step.round, spawned: null },
@@ -627,7 +661,7 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
-        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, spawned: { stage: 'implement', round: 1 } } } : {}),
+        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: defaultPlan(), planErrors: [], spawned: { stage: 'implement', round: 1 } } } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,
@@ -916,48 +950,25 @@ export function apply(ctx, config = {}) {
   })
 
   // Shell-level policy: the company owns the merge gate and the default branch,
-  // so a session cannot talk its way past either one with a command. Merging is
-  // reserved for the session root (its CEO); a specialist agent cannot merge,
-  // and no session may push straight to the default branch.
+  // so a session cannot talk its way past either one with a command. A merge
+  // needs the single-use allowance the executor wrote for that exact pull
+  // request, and no session may push straight to the default branch.
   const SHELL_TOOLS = new Set(['bash', 'shell', 'terminal', 'run_terminal_cmd'])
-
-  function isSessionRoot(agent) {
-    if (!agent) return false
-    if (!subagents?.rootOf) return 'unavailable'
-    try {
-      const root = subagents.rootOf(agent)
-      if (root === agent) return true
-      // A provider may hand back an equivalent object rather than the same one.
-      if (root?.id && agent?.id) return root.id === agent.id
-      return false
-    } catch {
-      return 'unavailable'
-    }
-  }
 
   ctx.tools.guard(exec => {
     if (!SHELL_TOOLS.has(exec.name)) return undefined
     const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
     if (!command) return undefined
     if (/\bgh\s+pr\s+merge\b/.test(command)) {
-      const root = isSessionRoot(exec.agent)
-      if (root === 'unavailable') {
-        return {
-          reason: 'Director cannot prove which session is the CEO here (the subagent service is unavailable), so it refuses the merge.',
-          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
-        }
-      }
-      if (!root) {
-        return {
-          reason: 'Only the session CEO may merge a pull request. Finish the work, report to the CEO and let it run the merge gate.',
-          info: { code: 'DIRECTOR_MERGE_AUTHORITY' },
-        }
-      }
       if (company.config.mergePolicy === 'never') {
         return {
           reason: 'Director merge policy is "never": this company does not merge pull requests automatically or on request.',
           info: { code: 'DIRECTOR_MERGE_POLICY' },
         }
+      }
+      const taken = takeAllowance({ dir: company.dir.root, command })
+      if (!taken.ok) {
+        return { reason: taken.reason, info: { code: 'DIRECTOR_MERGE_ALLOWANCE' } }
       }
     }
     if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !company.config.allowDirectPush) {

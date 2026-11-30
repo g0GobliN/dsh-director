@@ -20,16 +20,17 @@ test('the default plan validates and round-trips unchanged', () => {
   assert.deepEqual(result.plan, plan)
 })
 
-test('the default plan is implement, verify, repair and review in that order', () => {
-  assert.deepEqual(idsOf(defaultPlan()), ['implement', 'verify', 'repair', 'review'])
+test('the default plan is implement, verify, repair, review and merge in that order', () => {
+  assert.deepEqual(idsOf(defaultPlan()), ['implement', 'verify', 'repair', 'review', 'merge'])
 })
 
 test('the default plan carries the stage shape and today\'s gates', () => {
-  const [implement, verify, repair, review] = defaultPlan().stages
+  const [implement, verify, repair, review, merge] = defaultPlan().stages
   assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false })
   assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false })
   assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true })
   assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false })
+  assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'report' })
 })
 
 test('STAGE_SHAPE documents the fields, roles and gates', () => {
@@ -135,8 +136,8 @@ test('nextStage walks the default chain and returns null at the end', () => {
     chain.push(current)
     current = nextStage(plan, current)?.id ?? null
   }
-  assert.deepEqual(chain, ['implement', 'verify', 'repair', 'review'])
-  assert.equal(nextStage(plan, 'review'), null)
+  assert.deepEqual(chain, ['implement', 'verify', 'repair', 'review', 'merge'])
+  assert.equal(nextStage(plan, 'merge'), null)
 })
 
 test('nextStage returns null for an unknown id, and the readers tolerate a refused plan', () => {
