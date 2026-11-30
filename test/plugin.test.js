@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -28,6 +28,7 @@ function harness(options = {}) {
   homes.push(workspace)
   // Materialize the roster first, then pin every fake agent to that workspace:
   // agent records are loaded verbatim, so the cwd must be on disk before apply.
+  mkdirSync(join(home, 'agents'), { recursive: true })
   for (const agent of createCompany({ home }).listAgents()) {
     writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
   }
@@ -126,6 +127,11 @@ function harness(options = {}) {
     },
   }
   apply(ctx, { home, ...options })
+  // apply() seeds the roster too; prove it did not overwrite the pinned cwd,
+  // otherwise the leak this file guards against would silently come back.
+  for (const agent of createCompany({ home }).listAgents()) {
+    assert.equal(agent.cwd, workspace, `agent ${agent.id} must keep its workspace after apply()`)
+  }
   return { ctx, state, home, workspace }
 }
 
@@ -300,8 +306,13 @@ test('a spawned task records its goal line under the worker workspace, not the r
   const { state, workspace } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const root = sessionAgent('session-goal-root')
+  const repoGoal = join(process.cwd(), 'goal.md')
+  const before = existsSync(repoGoal) ? readFileSync(repoGoal, 'utf8') : null
   const started = await spawn.execute({ agent: 'coder', task: 'Keep the tree clean.', subject: 'Tree clean' }, { agent: root, signal: new AbortController().signal })
   assert.equal(started.queued, false)
+  // The fallback must not have written anything into the working tree either.
+  const after = existsSync(repoGoal) ? readFileSync(repoGoal, 'utf8') : null
+  assert.equal(after, before, 'the repository goal file must be untouched')
   // The fake agent's cwd is the harness workspace, so the goal recorder must
   // create its file there instead of falling back to process.cwd() (issue #32).
   const goal = join(workspace, 'goal.md')
