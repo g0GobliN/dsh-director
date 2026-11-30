@@ -72,7 +72,8 @@ function fakeBoard({ columns = [], cards = [], failOn, failOnceOn, loseResponseO
     if (failOn === name) throw new Error(`boom:${name}`)
     if (failOnceOn === name) {
       failOnceOn = undefined
-      throw new Error(`boom-once:${name}`)
+      // A dropped socket: the only class of failure that earns a retry.
+      throw Object.assign(new Error(`boom-once:${name}`), { code: 'ETIMEDOUT' })
     }
     if (refuseOn === name) return envelope({ error: `refused:${name}` })
     if (name === 'kanban_get') return envelope({ message: 'Board loaded' })
@@ -287,6 +288,21 @@ test('a thrown mirror call is retried once, then succeeds', async () => {
   const link = await bridge.syncTask({ id: 't14', subject: 'Existing', status: 'RUNNING', kanbanCardId: 'card-1' })
   assert.equal(link.cardId, 'card-1')
   assert.equal(calls.filter(([name]) => name === 'kanban_move_card').length, 2, 'a thrown call earns exactly one retry')
+})
+
+test('a deterministic throw is not retried', async () => {
+  const columns = COLUMNS.map((column, index) => ({ id: `col-${index}`, title: column.title }))
+  const { call, calls } = fakeBoard({
+    columns,
+    cards: [{ id: 'card-1', title: 'Existing', columnId: 'col-1', note: '**Director task** `t15`' }],
+    failOn: 'kanban_move_card',
+  })
+  const bridge = createKanbanBridge({ call, options: { mirrorRetryDelayMs: 0 } })
+  await assert.rejects(
+    () => bridge.syncTask({ id: 't15', subject: 'Existing', status: 'RUNNING', kanbanCardId: 'card-1' }),
+    /boom:kanban_move_card/,
+  )
+  assert.equal(calls.filter(([name]) => name === 'kanban_move_card').length, 1, 'a deterministic failure is an answer')
 })
 
 test('an existing board is not duplicated', async () => {

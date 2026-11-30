@@ -141,7 +141,7 @@ test('an invalid argument is one unknown line and exits 0', (t) => {
 })
 
 test('the guard has no debug output outside its single reporter', () => {
-  // A bare console.log is a debug statement, not the documented report line:
+  // The CLI prints only the documented report line; a raw debug print is not it:
   // the CLI writes exactly one line through `report` and nothing else.
   const source = readFileSync(SCRIPT, 'utf8')
   assert.doesNotMatch(source, /console\.log\s*\(/, 'the guard must not print outside its reporter')

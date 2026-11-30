@@ -130,15 +130,22 @@ export function apply(ctx, config = {}) {
       // A task whose mirror stays broken must be visible on the Director board,
       // not only in an event stream.
       onTerminalFailure: (taskId, reason) => {
+        // A mirror failure only blocks work that has not been handed on yet. A
+        // card waiting on review, in PR or finished keeps the blocker that says
+        // why it is there, and a board-wide outage must not paint every card.
         const task = company.getTask(taskId)
-        if (task) {
+        const parked = ['REVIEW_REQUIRED', 'PR_OPEN', 'COMPLETED', 'CANCELLED', 'FAILED', 'BLOCKED']
+        const inFlight = task && !parked.includes(task.status)
+        if (inFlight) {
           const existing = task.blocker ? String(task.blocker) : ''
-          // A real blocker already explains why the task stopped; the mirror
-          // failure is secondary and must not erase it.
-          if (!existing) company.updateTask(taskId, { blocker: 'kanban-mirror' }, 'director')
-          else if (!existing.includes('kanban-mirror')) {
-            company.updateTask(taskId, { blocker: `${existing}; kanban-mirror` }, 'director')
-          }
+          const blocker = existing.includes('kanban-mirror')
+            ? existing
+            : existing
+              ? `${existing}; kanban-mirror`
+              : 'kanban-mirror'
+          // getTask and updateTask run in the same synchronous turn, so the
+          // composition above cannot lose a concurrent change between them.
+          if (blocker !== existing) company.updateTask(taskId, { blocker }, 'director')
         }
         company.logEvent('kanban/failed', { taskId, reason, error: reason }, 'director')
       },
