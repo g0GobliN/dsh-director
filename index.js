@@ -121,12 +121,20 @@ function retryName(name) {
 }
 
 async function startWorkerChild(subagents, spec) {
-  try {
-    return await subagents.startActivation({ ...spec, name: spec.name })
-  } catch (error) {
-    if (!/already used/i.test(String(error?.message ?? error ?? ''))) throw error
-    return subagents.startActivation({ ...spec, name: retryName(spec.name) })
+  let name = spec.name
+  // Attempt the planned name, then two more with a fresh suffix: the host can
+  // already hold any name this plugin invents. A refusal for another reason, or
+  // a fourth refusal, is a real failure and is thrown.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await subagents.startActivation({ ...spec, name })
+    } catch (error) {
+      if (!/already used/i.test(String(error?.message ?? error ?? ''))) throw error
+      if (attempt === 2) throw error
+      name = retryName(name)
+    }
   }
+  throw new Error(`could not start a child for "${spec.name}"`)
 }
 
 function json(res, status, value) {

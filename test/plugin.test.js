@@ -343,6 +343,8 @@ test('a name the host already holds is retried once with a fresh suffix', async 
   const started = await spawn.execute({ agent: 'coder', task: 'Survive a foreign name.' }, { agent: root, signal: new AbortController().signal })
   assert.equal(started.queued, false, 'a foreign name must not fail the card')
   assert.equal(state.refuseFirstStart, false, 'the host refused exactly once')
+  assert.equal(state.childNames.has(started.name), true, 'the retried name is one the host now holds')
+  assert.equal(state.childNames.has(state.activations[0].name), true, 'the refused name stays held, as the host keeps it')
   assert.ok(started.name.length <= 32 && /^[a-z][a-z0-9-]*$/.test(started.name), `valid name, got ${started.name}`)
   assert.match(started.name, /-[a-z0-9]{4}$/, 'the retry carries a fresh suffix')
 })
