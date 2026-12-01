@@ -383,8 +383,12 @@ test('a stored list is normalised, and a rendered line is refused', async () => 
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent: sessionAgent('session-transition-validate'), signal: new AbortController().signal })
   // A caller that writes a rendered line back is refused, not stored as an
-  // opaque entry: only records reach the card.
-  assert.throws(() => company.updateTask(started.taskId, { transitions: ['2026-01-01T00:00:00.000Z coder: implement -> verify advanced'] }, 'test'), /must be a record object/)
+  // opaque entry: only records reach the card. The refusal happens before
+  // anything is stored, so the card keeps exactly the state it had.
+  const before = taskFile(home, started.taskId)
+  assert.throws(() => company.updateTask(started.taskId, { status: 'COMPLETED', transitions: ['2026-01-01T00:00:00.000Z coder: implement -> verify advanced'] }, 'test'), /must be a record object/)
+  assert.notEqual(taskFile(home, started.taskId).status, 'COMPLETED')
+  assert.equal(taskFile(home, started.taskId).transitions.length, before.transitions.length)
   company.updateTask(started.taskId, { transitions: [{ from: 'implement', to: 'verify', actor: 'coder', decision: 'advanced' }] }, 'test')
   const saved = taskFile(home, started.taskId)
   assert.equal(saved.transitions.length, 1)
