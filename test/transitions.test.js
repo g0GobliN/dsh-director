@@ -229,7 +229,7 @@ test('latest returns the tail, and all of it when no count is asked for', () => 
 
 // --- the executor's decisions ----------------------------------------------
 
-test('an advance is recorded with the worker that decided it and its verdict', async () => {
+test('an advance is recorded with the executor as actor and the worker verdict beside it', async () => {
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent: sessionAgent('session-transition-advance'), signal: new AbortController().signal })
@@ -244,12 +244,12 @@ test('an advance is recorded with the worker that decided it and its verdict', a
   const [entry] = saved.transitions
   assert.deepEqual(
     [entry.from, entry.to, entry.actor, entry.verdict, entry.decision, entry.reason],
-    ['implement', 'verify', 'coder', 'pass', 'advanced', null],
+    ['implement', 'verify', 'controller', 'pass', 'advanced', null],
   )
   assert.match(entry.at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
 
   // The same record is what director_task get hands the operator.
-  assert.deepEqual(task.transitionsText, [`${entry.at} coder: implement -> verify advanced`])
+  assert.deepEqual(task.transitionsText, [`${entry.at} controller: implement -> verify advanced`])
 })
 
 test('a hold is recorded with the executor as actor and the blocker as its reason', async () => {
@@ -317,12 +317,12 @@ test('the merge request and the completion are recorded as their own decisions',
   report(state, checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   const mergeStage = await waitFor(now, atStage('merge'), 'the merge stage')
 
-  // Asking for the merge is its own decision: review -> merge, decided by the
-  // verifier whose PASS carried it there.
+  // Asking for the merge is its own decision: review -> merge, made by the
+  // executor on the verifier's PASS, so the actor is the executor.
   const atMerge = taskFile(home, started.taskId).transitions.at(-1)
   assert.deepEqual(
     [atMerge.from, atMerge.to, atMerge.actor, atMerge.verdict, atMerge.decision, atMerge.reason],
-    ['review', 'merge', 'qa', 'pass', 'merge', null],
+    ['review', 'merge', 'controller', 'pass', 'merge', null],
   )
 
   // The shell spends the allowance; the MERGED report then closes the card.
@@ -330,12 +330,12 @@ test('the merge request and the completion are recorded as their own decisions',
   report(state, checkerOf(mergeStage), 'Head verified.\nhttps://github.com/g0GobliN/dsh-director/pull/99\nMERGED cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd')
   const done = await waitFor(now, current => current.status === 'COMPLETED', 'the completed card')
 
-  // The merge stage runs as the implementer, so its report is credited to that
-  // worker, not to the verifier that asked for the merge.
+  // Completing the card is the executor's decision too; the merge stage's own
+  // report is what it decided on, not who decided.
   const last = taskFile(home, started.taskId).transitions.at(-1)
   assert.deepEqual(
     [last.from, last.to, last.actor, last.verdict, last.decision, last.reason],
-    ['merge', null, 'coder', null, 'completed', 'merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd'],
+    ['merge', null, 'controller', null, 'completed', 'merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd'],
   )
   assert.match(done.transitionsText.at(-1), /merge -> - completed \(merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\)$/)
 })

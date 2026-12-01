@@ -631,9 +631,10 @@ export function apply(ctx, config = {}) {
     const transitionEntry = entry => ({
       from: flow.stage,
       to: null,
-      // A report that produced a verdict is credited to the worker that
-      // wrote it; an executor refusal names the controller instead.
-      actor: worker?.agentId ?? worker?.agentName ?? 'worker',
+      // The executor makes every recorded decision, so the actor names the
+      // decider. A worker's own verdict is already on the entry as `verdict`;
+      // crediting the worker here would mix "who reported" with "who decided".
+      actor: 'controller',
       verdict: null,
       ...entry,
     })
@@ -952,8 +953,10 @@ export function apply(ctx, config = {}) {
         reason: step.reason ?? null,
       })
       if (started.queued) {
-        // No worker exists yet; the start that finally runs this card rebinds it.
-        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason, transitions: receipt }, 'controller')
+        // No worker exists yet, so nothing has advanced: the receipt belongs to
+        // the start that finally binds a worker for this stage, never to the
+        // queue write (a queued card can still fail to start).
+        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
       } else if (started.worker?.id) {
         rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId }, receipt)
       }
