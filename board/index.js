@@ -13,11 +13,12 @@ import { matchCardSearch } from './search.js'
  * - Browser API: ctx.get('connection') registers the authenticated /api/kanban route.
  *
  * Per-workspace data model (disk files include schemaVersion):
- *   schemaVersion: 6
+ *   schemaVersion: 7
  *   completedColumnId: string | null
  *   columns: [{ id, title }]
  *   labels: [{ name, color }] // name is the unique key and binds the color
  *   cards:   [{ id, columnId, title, note, label, priority, dueDate, completedAt, createdAt, createdBy,
+ *               startedAt, lastHeartbeatAt, finishedAt, agentId, workerId,
  *               comments: [{ id, content, source, createdAt }] }]
  *   activities: [{ id, ts, cardId, type, source, field?, from?, to?, meta? }] // append-only log
  *
@@ -48,7 +49,7 @@ export const inject = ['tools']
 // Back up old files before following the migration chain on first access.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 export const LEGACY_VERSION = 0
 
 // Append-only activity log persisted with the board; drop oldest events above the limit.
@@ -90,6 +91,51 @@ const isDueDate = (value) => {
   return day <= [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
 }
 
+// Card timing uses canonical ISO strings so elapsed time and the heartbeat window
+// compare without parsing. A card carries a start while it is being worked on and a
+// finish once it reaches the completion column; Director writes both through the tools.
+const TIMING_FIELDS = ['startedAt', 'lastHeartbeatAt', 'finishedAt']
+
+// A column ends a card's clock when it means the work is over: the board's own
+// completion column, plus the Director columns that end a card without
+// finishing it. Without this a cancelled card kept counting time forever.
+const TERMINAL_COLUMN_TITLE = /^(cancelled|failed)$/i
+const isTerminalColumn = (board, column) => Boolean(column) && (column.id === board.completedColumnId || TERMINAL_COLUMN_TITLE.test(String(column.title)))
+const WORKER_FIELDS = ['agentId', 'workerId']
+const isCanonicalIso = (value) =>
+  typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
+// Director names the working column "In Progress" and the intake column "Todo";
+// timing follows those titles the same way the Director's own sync does.
+const ACTIVE_COLUMN_TITLE = 'In Progress'
+const OPEN_COLUMN_TITLE = 'Todo'
+const timingInputError = (args) => {
+  for (const field of TIMING_FIELDS) {
+    const value = args[field]
+    if (value === undefined || value === null) continue
+    if (!isCanonicalIso(value)) return 'Card ' + field + ' must be an ISO timestamp'
+  }
+  for (const field of WORKER_FIELDS) {
+    const value = args[field]
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'string' || !value) return 'Card ' + field + ' must be a non-empty string'
+  }
+  return null
+}
+// Apply only the timing fields the caller supplied, so a patch cannot erase history by omission.
+const applyTiming = (args, card) => {
+  for (const field of [...TIMING_FIELDS, ...WORKER_FIELDS]) {
+    if (args[field] === null) card[field] = null
+    else if (args[field] !== undefined) card[field] = args[field]
+  }
+}
+const timingSnapshot = (card) => ({
+  startedAt: card.startedAt ?? null,
+  lastHeartbeatAt: card.lastHeartbeatAt ?? null,
+  finishedAt: card.finishedAt ?? null,
+  agentId: card.agentId ?? null,
+  workerId: card.workerId ?? null,
+})
+
 // Canonical v1 entity shapes: fill missing defaults without changing valid data.
 const normColumn = (c) =>
   isObj(c) ? { id: strField(c.id, ''), title: strField(c.title, 'Untitled') } : null
@@ -104,6 +150,11 @@ const normCard = (c) =>
         note: typeof c.note === 'string' ? c.note : '',
         label: typeof c.label === 'string' && c.label ? c.label : null,
         priority: typeof c.priority === 'string' ? c.priority : null,
+        startedAt: null,
+        lastHeartbeatAt: null,
+        finishedAt: null,
+        agentId: null,
+        workerId: null,
       }
     : null
 
@@ -171,6 +222,17 @@ export const MIGRATIONS = {
     schemaVersion: 5,
     // Truncated, title-based activity history cannot reliably recover completion times.
     cards: Array.isArray(data.cards) ? data.cards.map((card) => isObj(card) ? { ...card, completedAt: null } : card) : data.cards,
+  }),
+  6: (data) => ({
+    ...data,
+    schemaVersion: 7,
+    // v6 -> v7: add the Director timing fields. An older board carries no runtime
+    // history, so every card starts without a start, heartbeat or finish time.
+    cards: Array.isArray(data.cards)
+      ? data.cards.map((card) => isObj(card)
+        ? { ...card, startedAt: null, lastHeartbeatAt: null, finishedAt: null, agentId: null, workerId: null }
+        : card)
+      : data.cards,
   }),
 }
 
@@ -266,6 +328,12 @@ export function validateBoard(data) {
       if (c.completedAt !== null && (typeof c.completedAt !== 'string' || !Number.isFinite(Date.parse(c.completedAt)) || new Date(c.completedAt).toISOString() !== c.completedAt)) errors.push('card has invalid completion time: ' + c.id)
       if (c.completedAt !== null && c.columnId !== data.completedColumnId) errors.push('incomplete card has a completion time: ' + c.id)
       if (c.priority != null && !['high', 'medium', 'low'].includes(c.priority)) errors.push('card has invalid priority: ' + c.id)
+      for (const field of TIMING_FIELDS) {
+        if (c[field] != null && !isCanonicalIso(c[field])) errors.push('card has invalid ' + field + ': ' + c.id)
+      }
+      for (const field of WORKER_FIELDS) {
+        if (c[field] != null && (typeof c[field] !== 'string' || !c[field])) errors.push('card has invalid ' + field + ': ' + c.id)
+      }
       for (const comment of c.comments) {
         if (!isObj(comment) || typeof comment.id !== 'string' || !comment.id || typeof comment.content !== 'string' || !comment.content.trim() || comment.content.length > 2000 || !['human', 'agent'].includes(comment.source) || typeof comment.createdAt !== 'string' || !comment.createdAt) {
           errors.push('card comments contain an invalid entry: ' + c.id)
@@ -638,6 +706,11 @@ export function apply(ctx) {
       completedAt: c.completedAt,
       createdAt: typeof c.createdAt === 'string' ? c.createdAt : null,
       createdBy: typeof c.createdBy === 'string' ? c.createdBy : null,
+      startedAt: c.startedAt ?? null,
+      lastHeartbeatAt: c.lastHeartbeatAt ?? null,
+      finishedAt: c.finishedAt ?? null,
+      agentId: c.agentId ?? null,
+      workerId: c.workerId ?? null,
       images: c.images.map(imageRef),
       comments: Array.isArray(c.comments)
         ? c.comments.map((comment) => ({
@@ -666,8 +739,14 @@ export function apply(ctx) {
       priority: c.priority ?? null,
       dueDate: c.dueDate,
       completedAt: c.completedAt,
+      startedAt: c.startedAt,
+      lastHeartbeatAt: c.lastHeartbeatAt,
+      finishedAt: c.finishedAt,
+      agentId: c.agentId,
+      workerId: c.workerId,
       commentCount: c.comments.length,
       imageCount: c.images.length,
+      comments: c.comments.map((comment) => ({ content: comment.content, createdAt: comment.createdAt })),
     })),
   })
 
@@ -744,10 +823,13 @@ export function apply(ctx) {
 
       case 'addCard': {
         if (a.dueDate !== undefined && a.dueDate !== null && a.dueDate !== '' && !isDueDate(a.dueDate)) return result({ error: 'Due date must be a real calendar date in YYYY-MM-DD format' })
+        const timingError = timingInputError(a)
+        if (timingError) return result({ error: timingError })
         const col = findColumn(board, str(a.columnId, '')) || board.columns[0]
         if (!col) return result({ error: 'No list available' })
         const label = typeof a.label === 'string' ? clampText(a.label, LABEL_LIMIT, 'Label', board) : undefined
         if (label && !findLabel(board, label)) return result({ error: 'Label not found: ' + label })
+        const createdAt = new Date().toISOString()
         const card = {
           id: nextId('k'),
           columnId: col.id,
@@ -756,12 +838,25 @@ export function apply(ctx) {
           label,
           priority: normPriority(a.priority),
           dueDate: a.dueDate || null,
-          createdAt: new Date().toISOString(),
+          createdAt,
           createdBy: actor,
+          startedAt: null,
+          lastHeartbeatAt: null,
+          finishedAt: null,
+          agentId: null,
+          workerId: null,
           comments: [],
           images: [],
         }
+        applyTiming(a, card)
+        // A card created straight into the working column starts now; one created
+        // already finished carries the same instant as its completion time.
+        if (col.title === ACTIVE_COLUMN_TITLE) {
+          if (!card.startedAt) card.startedAt = createdAt
+          if (!card.lastHeartbeatAt) card.lastHeartbeatAt = createdAt
+        }
         card.completedAt = col.id === board.completedColumnId ? card.createdAt : null
+        if (col.id === board.completedColumnId) card.finishedAt = card.finishedAt || card.completedAt
         board.cards.push(card)
         record(board, {
           cardId: card.id,
@@ -781,28 +876,43 @@ export function apply(ctx) {
 
       case 'updateCard': {
         if (a.dueDate !== undefined && a.dueDate !== null && a.dueDate !== '' && !isDueDate(a.dueDate)) return result({ error: 'Due date must be a real calendar date in YYYY-MM-DD format' })
+        const timingError = timingInputError(a)
+        if (timingError) return result({ error: timingError })
         const card = findCard(board, str(a.id, ''))
         if (card) {
           const nextLabel = typeof a.label === 'string' ? clampText(a.label, LABEL_LIMIT, 'Label', board) : undefined
           if (nextLabel && !findLabel(board, nextLabel)) return result({ error: 'Label not found: ' + nextLabel })
+          // Timing fields follow the column, not the caller: a start only belongs
+          // to a working card and a finish only to a completed one, or the elapsed
+          // and stale values the board route reads would describe a false state.
+          if (a.startedAt !== undefined && a.startedAt !== null) {
+            const col = findColumn(board, card.columnId)
+            if (!col || col.title !== ACTIVE_COLUMN_TITLE) return result({ error: 'startedAt can only be set on a card in "' + ACTIVE_COLUMN_TITLE + '"' })
+          }
+          if (a.finishedAt !== undefined && a.finishedAt !== null) {
+            if (!isTerminalColumn(board, findColumn(board, card.columnId))) return result({ error: 'finishedAt can only be set on a card in a terminal list' })
+          }
           const before = {
             title: card.title,
             note: card.note,
             label: card.label ?? null,
             priority: card.priority ?? null,
             dueDate: card.dueDate,
+            timing: timingSnapshot(card),
           }
           if (typeof a.title === 'string') card.title = clampText(a.title, TITLE_LIMIT, 'Title', board) || card.title
           if (typeof a.note === 'string') card.note = clampText(a.note, NOTE_LIMIT, 'Note', board)
           if (typeof a.label === 'string') card.label = nextLabel || undefined
           if (typeof a.priority === 'string') card.priority = normPriority(a.priority)
           if (a.dueDate !== undefined) card.dueDate = a.dueDate || null
+          applyTiming(a, card)
           const after = {
             title: card.title,
             note: card.note,
             label: card.label ?? null,
             priority: card.priority ?? null,
             dueDate: card.dueDate,
+            timing: timingSnapshot(card),
           }
           if (after.title !== before.title) {
             record(board, { cardId: card.id, type: 'card_title_changed', source: actor, field: 'title', from: before.title, to: after.title })
@@ -818,6 +928,10 @@ export function apply(ctx) {
           }
           if (after.priority !== before.priority) {
             record(board, { cardId: card.id, type: 'card_priority_changed', source: actor, field: 'priority', from: before.priority, to: after.priority })
+          }
+          const changedTiming = Object.keys(after.timing).filter((field) => after.timing[field] !== before.timing[field])
+          if (changedTiming.length > 0) {
+            record(board, { cardId: card.id, type: 'card_timing_changed', source: actor, meta: { fields: changedTiming } })
           }
           await save(workspace, session)
         }
@@ -861,9 +975,30 @@ export function apply(ctx) {
         const fromCol = findColumn(board, card.columnId)
         const fromTitle = fromCol ? fromCol.title : String(card.columnId)
         const changedColumn = card.columnId !== target.id
+        const terminal = isTerminalColumn(board, target)
         board.cards = board.cards.filter((c) => c.id !== card.id)
-        if (changedColumn) card.completedAt = target.id === board.completedColumnId ? new Date().toISOString() : null
+        const at = new Date().toISOString()
+        const entering = changedColumn ? target.title : null
+        if (changedColumn) card.completedAt = target.id === board.completedColumnId ? at : null
         card.columnId = target.id
+        if (entering === ACTIVE_COLUMN_TITLE) {
+          if (!card.startedAt) card.startedAt = at
+          card.lastHeartbeatAt = at
+        } else if (entering === OPEN_COLUMN_TITLE) {
+          card.startedAt = null
+          card.lastHeartbeatAt = null
+        } else if (entering && !terminal) {
+          // A card parked in Review or Blocked is not running, so its clock stops
+          // here; it restarts only when work resumes in the active column.
+          card.startedAt = null
+          card.lastHeartbeatAt = null
+        }
+        if (changedColumn) {
+          // `completedAt` is the completion column's own field and validation
+          // keeps it there; `finishedAt` is what stops the clock for any column
+          // that ends a card.
+          card.finishedAt = terminal ? card.completedAt ?? at : null
+        }
         const inCol = board.cards.filter((c) => c.columnId === target.id)
         const toIndex = typeof a.toIndex === 'number' && Number.isFinite(a.toIndex)
           ? Math.max(0, Math.min(Math.floor(a.toIndex), inCol.length))
@@ -876,6 +1011,34 @@ export function apply(ctx) {
         }
         await save(workspace, session)
         return result({ message: 'Moved to "' + target.title + '"' })
+      }
+
+      case 'heartbeat': {
+        const id = str(a.cardId ?? a.id, '')
+        const card = findCard(board, id)
+        if (!card) return result({ error: 'Card not found: ' + id })
+        if (card.completedAt !== null || card.columnId === board.completedColumnId) {
+          return result({
+            cardId: card.id,
+            card: cloneBoard(board).cards.find((c) => c.id === card.id),
+            message: 'Card is finished; heartbeat ignored',
+          })
+        }
+        // Only a card that is actually running has a clock to move: a parked card
+        // would otherwise report a heartbeat with no start behind it.
+        const heartbeatColumn = findColumn(board, card.columnId)
+        if (!heartbeatColumn || heartbeatColumn.title !== ACTIVE_COLUMN_TITLE) {
+          return result({ error: 'Card is not in "' + ACTIVE_COLUMN_TITLE + '"; heartbeat ignored' })
+        }
+        const at = a.at === undefined || a.at === null ? new Date().toISOString() : a.at
+        if (!isCanonicalIso(at)) return result({ error: 'Card lastHeartbeatAt must be an ISO timestamp' })
+        card.lastHeartbeatAt = at
+        await save(workspace, session)
+        return result({
+          cardId: card.id,
+          card: cloneBoard(board).cards.find((c) => c.id === card.id),
+          message: 'Heartbeat recorded',
+        })
       }
 
       case 'addColumn': {
@@ -1342,10 +1505,26 @@ export function apply(ctx) {
       message: { type: 'string' },
       board: { type: 'object' },
       cardId: { type: 'string' },
+      card: { type: 'object' },
       warnings: { type: 'array', items: { type: 'string' } },
     },
     required: ['ok', 'message'],
     additionalProperties: false,
+  }
+  const cardElapsedMs = (card, now = Date.now()) => {
+    if (!card || !card.startedAt) return null
+    const start = Date.parse(card.startedAt)
+    if (!Number.isFinite(start)) return null
+    const end = card.finishedAt ? Date.parse(card.finishedAt) : now
+    return Number.isFinite(end) && end >= start ? end - start : null
+  }
+  const formatDuration = (ms) => {
+    const totalSeconds = Math.floor(ms / 1000)
+    const hours = Math.floor(totalSeconds / 3600)
+    const minutes = Math.floor((totalSeconds % 3600) / 60)
+    if (hours > 0) return hours + 'h ' + minutes + 'm'
+    if (minutes > 0) return minutes + 'm'
+    return totalSeconds + 's'
   }
   const renderBoard = (value) => {
     const b = value && value.board
@@ -1372,6 +1551,8 @@ export function apply(ctx) {
             card.title +
             (card.dueDate ? ' (due ' + card.dueDate + ')' : '') +
             (card.columnId === b.completedColumnId ? ' [completed; completedAt: ' + (card.completedAt || 'unknown') + ']' : '') +
+            (card.startedAt ? ' (started ' + card.startedAt + ')' : '') +
+            (cardElapsedMs(card) !== null ? ' (elapsed ' + formatDuration(cardElapsedMs(card)) + ')' : '') +
             (card.commentCount ? ' (' + card.commentCount + ' comments)' : '') +
             (card.imageCount ? ' (' + card.imageCount + ' images)' : ''),
           )
@@ -1535,6 +1716,11 @@ export function apply(ctx) {
           label: { type: 'string', description: `Label name (optional; max ${LABEL_LIMIT} chars): e.g. New Feature, bug, Feedback` },
           priority: { type: 'string', enum: ['high', 'medium', 'low'], description: 'Priority (optional): high=P0 / medium=P1 / low=P2' },
           dueDate: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional local calendar date in YYYY-MM-DD format, without time or timezone. Resolve relative dates such as Friday using the user local date and confirm the concrete date. Omit to keep unchanged (new cards default to no date); null or empty string clears it. Due today is not overdue until the next local day; completed-column cards are excluded.' },
+          startedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp when work on the card started; a card created in the In Progress column is stamped with its createdAt.' },
+          lastHeartbeatAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp of the last worker heartbeat; null clears it.' },
+          finishedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp when the card finished; a card created in the completed column is stamped with its completedAt.' },
+          agentId: { type: 'string', description: 'Optional Director agent id that owns the card' },
+          workerId: { type: 'string', description: 'Optional Director worker id that owns the card' },
         },
         required: ['title'],
       },
@@ -1555,6 +1741,11 @@ export function apply(ctx) {
           label: { type: 'string', description: `New label name (optional; max ${LABEL_LIMIT} chars); pass empty string to clear` },
           priority: { type: 'string', enum: ['high', 'medium', 'low', ''], description: 'New priority (optional): high=P0 / medium=P1 / low=P2; pass empty string to clear' },
           dueDate: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional local calendar date in YYYY-MM-DD format, without time or timezone. Resolve relative dates such as Friday using the user local date and confirm the concrete date. Omit to keep unchanged (new cards default to no date); null or empty string clears it. Due today is not overdue until the next local day; completed-column cards are excluded.' },
+          startedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp when work on the card started; null clears it.' },
+          lastHeartbeatAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp of the last worker heartbeat; null clears it.' },
+          finishedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp when the card finished; null clears it.' },
+          agentId: { type: 'string', description: 'Optional Director agent id that owns the card; empty string clears it' },
+          workerId: { type: 'string', description: 'Optional Director worker id that owns the card; empty string clears it' },
         },
         required: ['id'],
       },
@@ -1591,6 +1782,22 @@ export function apply(ctx) {
       output: output(renderBoard),
       async execute(args, exec) {
         return runTool('moveCard', args, exec)
+      },
+    },
+    {
+      name: 'kanban_heartbeat',
+      description: 'Stamp a card with a fresh heartbeat to show its worker is still alive. Use it while a card sits in In Progress and its worker keeps making progress; a card that already finished ignores the heartbeat.',
+      parameters: {
+        type: 'object',
+        properties: {
+          cardId: { type: 'string', description: 'Card id' },
+          at: { type: 'string', description: 'Optional ISO timestamp to record instead of the current time' },
+        },
+        required: ['cardId'],
+      },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('heartbeat', args, exec)
       },
     },
     {

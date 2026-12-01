@@ -16,10 +16,10 @@ test('statuses map onto the workflow columns', () => {
   assert.equal(columnTitleFor('REVIEW_REQUIRED'), 'Review')
   assert.equal(columnTitleFor('PR_OPEN'), 'in PR')
   assert.equal(columnTitleFor('COMPLETED'), 'Done')
-  assert.equal(columnTitleFor('FAILED'), 'Cancelled')
+  assert.equal(columnTitleFor('FAILED'), 'Failed')
   assert.equal(columnTitleFor('CANCELLED'), 'Cancelled')
   assert.equal(columnTitleFor('nonsense'), 'Todo')
-  assert.equal(COLUMNS.length, 7)
+  assert.equal(COLUMNS.length, 8)
 })
 
 test('the card body carries what a human needs to act', () => {
@@ -112,7 +112,7 @@ test('the bridge creates missing columns, adds a card and reuses it', async () =
   assert.equal(first.column, 'Todo')
   assert.ok(first.cardId)
   const added = calls.filter(([name]) => name === 'kanban_add_column').map(([, args]) => args.title)
-  assert.deepEqual(added, ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled'])
+  assert.deepEqual(added, ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed'])
 
   const second = await bridge.syncTask({ id: 't1', subject: 'Do work', status: 'RUNNING', kanbanCardId: first.cardId })
   assert.equal(second.cardId, first.cardId)
@@ -307,7 +307,7 @@ test('a deterministic throw is not retried', async () => {
 
 test('an existing board is not duplicated', async () => {
   const { call, calls } = fakeBoard({
-    columns: ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled'].map((title, index) => ({ id: `existing-${index}`, title })),
+    columns: ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed'].map((title, index) => ({ id: `existing-${index}`, title })),
   })
   const bridge = createKanbanBridge({ call })
   const link = await bridge.syncTask({ id: 't4', subject: 'Existing board', status: 'RUNNING' })
@@ -420,6 +420,7 @@ test('a pre-existing column is reused whatever its casing', async () => {
       { id: 'c9', title: 'In PR' },
       { id: 'c4', title: 'Done' },
       { id: 'c5', title: 'Cancelled' },
+      { id: 'c10', title: 'Failed' },
     ],
   })
   const bridge = createKanbanBridge({ call })
@@ -427,7 +428,7 @@ test('a pre-existing column is reused whatever its casing', async () => {
   assert.equal(calls.filter(([name]) => name === 'kanban_add_column').length, 0, 'no duplicate column')
   const added = calls.find(([name]) => name === 'kanban_add_card')
   assert.equal(added[1].columnId, 'c9')
-  assert.equal(state.columns.length, 7)
+  assert.equal(state.columns.length, 8)
 })
 
 test('a card with a pull request sits in in PR even while a repair runs', async () => {
@@ -446,7 +447,7 @@ test('a card with a pull request sits in in PR even while a repair runs', async 
 })
 
 test('a terminal or parked card with a pull request keeps its own column', async () => {
-  for (const [status, column] of [['FAILED', 'Cancelled'], ['PENDING', 'Todo']]) {
+  for (const [status, column] of [['FAILED', 'Failed'], ['CANCELLED', 'Cancelled'], ['PENDING', 'Todo']]) {
     const { state, call } = fakeBoard({})
     const bridge = createKanbanBridge({ call })
     const result = await bridge.syncTask({
