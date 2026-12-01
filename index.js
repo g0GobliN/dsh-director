@@ -29,6 +29,7 @@ import {
 import { defaultPlan } from './lib/plan.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
+import { dueForSweep, purgeable } from './lib/retention.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -207,6 +208,58 @@ export function apply(ctx, config = {}) {
       }
       return null
     }
+  }
+
+  // ------------------------------------------------------------------ retention
+
+  /**
+   * Delete cards nobody has touched for days (issue #46). The CEO calls this
+   * from the startup path and from pump/status — the two places that run "now
+   * and then" — and `dueForSweep` throttles it to once per `sweepEveryMs` so a
+   * busy pump loop does not scan the store on every turn.
+   *
+   * The record is deleted first and the mirrored card second: a board failure
+   * must not stop the sweep for every other card, so it is logged and the
+   * sweep continues. One event names every purge; an empty sweep logs nothing.
+   */
+  async function sweepTasks(reason, agent = null) {
+    const policy = company.config.retention ?? {}
+    if (policy.enabled === false) return { skipped: 'disabled', purged: [] }
+    const now = Date.now()
+    if (!dueForSweep(company.lastSweepAt(), now, policy.sweepEveryMs)) {
+      return { skipped: 'throttled', purged: [] }
+    }
+    if (agent) kanbanAgent = agent
+    const { purge } = purgeable(company.listTasks(), {
+      now,
+      terminalAfterMs: policy.terminalAfterMs,
+      staleAfterMs: policy.staleAfterMs,
+    })
+    const purged = []
+    for (const entry of purge) {
+      const task = company.getTask(entry.id)
+      if (!task) continue
+      company.deleteTask(entry.id)
+      if (task.kanbanCardId) {
+        try {
+          await kanban.deleteCard(task.kanbanCardId)
+        } catch (error) {
+          // The record is already gone; a board that refuses the delete must
+          // not stop the sweep for every other card.
+          company.logEvent('kanban/failed', { taskId: entry.id, cardId: task.kanbanCardId, reason: 'retention', error: String(error?.message ?? error) }, 'director')
+        }
+      }
+      purged.push({ id: entry.id, reason: entry.reason, idleMs: entry.idleMs })
+    }
+    if (purged.length > 0) {
+      company.logEvent('tasks/purged', {
+        reason,
+        ids: purged.map(entry => entry.id),
+        idleMs: Object.fromEntries(purged.map(entry => [entry.id, entry.idleMs])),
+      }, 'controller')
+    }
+    company.markSwept(Date.now())
+    return { skipped: null, purged }
   }
 
   // ---------------------------------------------------- self-improvement loop
@@ -873,7 +926,10 @@ export function apply(ctx, config = {}) {
       schema: { type: 'object', additionalProperties: true },
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
-    async execute(args) {
+    async execute(args, exec) {
+      // `status` is the CEO's periodic look at the company, so it is a natural
+      // place to collect expired cards; the sweep throttles itself.
+      await sweepTasks('status', exec?.agent ?? null)
       company.reconcileWorkers()
       const stats = company.stats()
       const result = {
@@ -965,6 +1021,9 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       if (!exec.agent) throw new Error('director_pump requires a live agent context')
+      // Pump runs after every worker finish, so the clock check keeps the
+      // purge scan off the common path while still catching a quiet hour.
+      await sweepTasks('pump', exec.agent)
       company.reconcileWorkers()
       const started = []
       const budget = Math.max(1, Math.min(8, Number(args?.limit ?? company.availableSlots())))
@@ -1344,6 +1403,12 @@ export function apply(ctx, config = {}) {
     }
     company.logEvent('plugin/unloaded', {}, 'plugin')
   }, 'dsh-director: tools')
+
+  // Start the retirement clock with the plugin. No agent context exists at
+  // startup, so a mirrored card is only deleted once a later pump/status
+  // supplies one; the record is still purged now, and the sweep is not
+  // repeated thanks to the persisted clock.
+  void sweepTasks('startup')
 
   return {
     company,
