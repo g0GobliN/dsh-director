@@ -190,6 +190,41 @@ export function apply(ctx, config = {}) {
   // ------------------------------------------------------- kanban projection
 
   let kanbanAgent = null
+  // Terminal task statuses end a card's clock; a card that reached one keeps a
+  // finishedAt even when its column is not the board's single completed column.
+  const TERMINAL_STATUSES = ['COMPLETED', 'CANCELLED', 'FAILED']
+  // Stamps already sent per card, so a repeated sync costs no extra board call.
+  const stampedWorkers = new Map()
+  const stampedBeat = new Set()
+  const stampedDone = new Set()
+  /**
+   * One board tool call through the host's tool service. The kanban bridge and
+   * the Director's own board route share it, so a refusal surfaces as an Error
+   * instead of travelling on as an empty board.
+   */
+  const kanbanCall = async (tool, args) => {
+    if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
+    const outcome = await ctx.tools.execute({
+      calls: [{ type: 'tool-call', id: `director-kanban-${randomUUID()}`, name: tool, arguments: JSON.stringify(args) }],
+      signal: new AbortController().signal,
+      agent: kanbanAgent,
+    })
+    const first = outcome?.results?.[0]?.result
+    if (first?.isError) throw new Error(textOf(first.content) || `${tool} failed`)
+    if (first?.value !== undefined) {
+      const refusal = first.value && typeof first.value === 'object' && typeof first.value.error === 'string' ? first.value.error : null
+      if (refusal) throw new Error(refusal)
+      return first.value
+    }
+    try {
+      const parsed = JSON.parse(textOf(first?.content))
+      if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string') throw new Error(parsed.error)
+      return parsed
+    } catch (error) {
+      if (error instanceof Error && !(error instanceof SyntaxError)) throw error
+      return { text: textOf(first?.content) }
+    }
+  }
   const kanban = createKanbanBridge({
     options: {
       boardTitle: company.config.kanban?.boardTitle ?? 'Director',
@@ -218,22 +253,7 @@ export function apply(ctx, config = {}) {
         company.logEvent('kanban/failed', { taskId, reason, error: reason }, 'director')
       },
     },
-    call: async (tool, args) => {
-      if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
-      const outcome = await ctx.tools.execute({
-        calls: [{ type: 'tool-call', id: `director-kanban-${randomUUID()}`, name: tool, arguments: JSON.stringify(args) }],
-        signal: new AbortController().signal,
-        agent: kanbanAgent,
-      })
-      const first = outcome?.results?.[0]?.result
-      if (first?.isError) throw new Error(textOf(first.content) || `${tool} failed`)
-      if (first?.value !== undefined) return first.value
-      try {
-        return JSON.parse(textOf(first?.content))
-      } catch {
-        return { text: textOf(first?.content) }
-      }
-    },
+    call: kanbanCall,
   })
 
   /**
@@ -248,6 +268,28 @@ export function apply(ctx, config = {}) {
       const link = await kanban.syncTask(task)
       if (link?.cardId && link.cardId !== task.kanbanCardId) {
         company.updateTask(task.id, { kanbanCardId: link.cardId }, 'director')
+      }
+      // The card carries who works on it and when: the board route reads those
+      // fields back, so a stale worker is visible without a second store.
+      if (link?.cardId) {
+        try {
+          const assignee = typeof task.assignee === 'string' ? task.assignee : ''
+          const [agentId, workerId] = assignee.includes(':') ? assignee.split(':', 2) : [assignee || agent.id, undefined]
+          if (stampedWorkers.get(link.cardId) !== (workerId ?? null)) {
+            await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) })
+            stampedWorkers.set(link.cardId, workerId ?? null)
+          }
+          if (task.status === 'RUNNING' && !stampedBeat.has(link.cardId)) {
+            await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
+            stampedBeat.add(link.cardId)
+          }
+          if (TERMINAL_STATUSES.includes(task.status) && !stampedDone.has(link.cardId)) {
+            await kanbanCall('kanban_update_card', { id: link.cardId, finishedAt: new Date().toISOString() })
+            stampedDone.add(link.cardId)
+          }
+        } catch (error) {
+          company.logEvent('kanban/stamp-failed', { taskId: task.id, cardId: link.cardId, error: String(error?.message ?? error) }, 'director')
+        }
       }
       // A card that synced again is no longer broken, so a mirror failure the
       // task recovered from must not keep claiming the board is stale.
@@ -266,6 +308,19 @@ export function apply(ctx, config = {}) {
         company.logEvent('kanban/failed', { taskId: task.id, reason, error: String(error?.message ?? error) }, 'director')
       }
       return null
+    }
+  }
+
+  /**
+   * Move a card's heartbeat. The board answers a missing or finished card on
+   * its own, so this never throws into a progress handler.
+   */
+  async function heartbeatCard(cardId) {
+    if (!cardId || !kanbanAgent) return
+    try {
+      await kanbanCall('kanban_heartbeat', { cardId })
+    } catch (error) {
+      company.logEvent('kanban/heartbeat-failed', { cardId, error: String(error?.message ?? error) }, 'director')
     }
   }
 
@@ -423,6 +478,10 @@ export function apply(ctx, config = {}) {
     company.heartbeat(worker.id)
     // Progress also renews the task lease, so a long stage cannot lose it.
     if (worker.taskId) company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+    // The same signal keeps the card's clock fresh: a card whose worker is
+    // emitting progress is never reported as stale.
+    const task = worker.taskId ? company.getTask(worker.taskId) : null
+    if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId)
   })
 
   ctx.on('subagent/end', info => {
@@ -1478,10 +1537,95 @@ export function apply(ctx, config = {}) {
 
   // ------------------------------------------------------------- control center
 
+  // ------------------------------------------------------------ board snapshot
+
+  const BOARD_STALE_MS = 300_000
+  const boardCardsOf = value => {
+    if (!value || typeof value !== 'object') return []
+    const board = Array.isArray(value.cards) ? value : value.board
+    return Array.isArray(board?.cards) ? board.cards : []
+  }
+  const boardColumnsOf = value => {
+    if (!value || typeof value !== 'object') return []
+    const columns = Array.isArray(value.columns) ? value.columns : value.board?.columns
+    return Array.isArray(columns) ? columns : []
+  }
+  const directorTaskIdOf = card => {
+    if (typeof card.note !== 'string') return null
+    const match = /\*\*Director task\*\*\s+`([^`]+)`/.exec(card.note)
+    return match ? match[1] : null
+  }
+  const isoMs = value => {
+    if (typeof value !== 'string' || !value) return null
+    const ms = Date.parse(value)
+    return Number.isFinite(ms) ? ms : null
+  }
+  const elapsedOf = (card, now) => {
+    const started = isoMs(card.startedAt)
+    if (started === null) return null
+    const finished = isoMs(card.finishedAt)
+    const end = finished === null ? now : finished
+    return end >= started ? end - started : null
+  }
+  const boardCardView = (card, tasks, now, inProgressId) => {
+    const task = tasks.get(directorTaskIdOf(card))
+    const assignee = typeof task?.assignee === 'string' ? task.assignee : ''
+    const [agentPart, workerPart] = assignee.includes(':') ? assignee.split(':', 2) : [assignee, null]
+    const lastBeat = isoMs(card.lastHeartbeatAt) ?? isoMs(card.startedAt)
+    return {
+      id: card.id,
+      title: card.title,
+      columnId: card.columnId,
+      agentId: card.agentId ?? (agentPart || null),
+      workerId: card.workerId ?? (workerPart || null),
+      startedAt: card.startedAt ?? null,
+      lastHeartbeatAt: card.lastHeartbeatAt ?? null,
+      elapsedMs: elapsedOf(card, now),
+      // Only a card someone is supposed to be working on can be stale: a card
+      // that never started has no clock to fall behind.
+      stale: card.columnId === inProgressId && lastBeat !== null && now - lastBeat > BOARD_STALE_MS,
+      priority: card.priority ?? null,
+      prUrl: typeof task?.prUrl === 'string' ? task.prUrl : null,
+      comments: Array.isArray(card.comments)
+        ? card.comments.map(comment => ({ content: comment.content, createdAt: comment.createdAt }))
+        : [],
+    }
+  }
+  /**
+   * The Director board as the panel reads it: the seven workflow columns in
+   * order, each card carrying its worker, its clock and its staleness. A
+   * missing column is created once, so the panel never shows a partial board.
+   */
+  async function directorBoard(agent) {
+    kanbanAgent = agent
+    await kanban.ensureColumns()
+    const value = await kanban.board(true)
+    const columns = boardColumnsOf(value)
+    const cards = boardCardsOf(value)
+    const tasks = new Map(company.listTasks().map(task => [task.id, task]))
+    const now = Date.now()
+    const inProgress = columns.find(column => String(column.title).toLowerCase() === 'in progress')
+    return {
+      ok: true,
+      columns: columns.map((column, order) => ({
+        id: column.id,
+        title: column.title,
+        order,
+        cards: cards.filter(card => card.columnId === column.id).map(card => boardCardView(card, tasks, now, inProgress?.id)),
+      })),
+      fetchedAt: new Date(now).toISOString(),
+    }
+  }
+
+  // Every route below hangs off this prefix, and the panel asks for the same
+  // base: the board endpoint must never carry a path of its own.
+  const API_PREFIX = '/sutra-orchestra/api'
+  const API_ROUTE = new RegExp('^' + API_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/?')
+
   const route = async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
-      const path = url.pathname.replace(/^\/sutra-orchestra\/api\/?/, '')
+      const path = url.pathname.replace(API_ROUTE, '')
       if (req.method === 'GET' && (path === 'state' || path === '')) {
         return json(res, 200, {
           stats: company.stats(),
@@ -1500,6 +1644,11 @@ export function apply(ctx, config = {}) {
           sessions: existsSync(company.dir.sessions) ? company.dir.sessions : null,
           home: company.home,
         })
+      }
+      if (req.method === 'GET' && path === 'board') {
+        const agent = kanbanAgent
+        if (!agent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        return json(res, 200, await directorBoard(agent))
       }
       if (req.method === 'POST' && path === 'config') {
         const body = await readBody(req)
@@ -1553,7 +1702,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
-    path: '/sutra-orchestra/api',
+    path: API_PREFIX,
     handler: (req, res) => { void route(req, res) },
   }), 'sutra-orchestra: control center api')
 
