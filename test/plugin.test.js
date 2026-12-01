@@ -123,7 +123,6 @@ function harness(options = {}) {
         state.childNames.add(spec.name)
         if (state.refuseFirstStart) {
           state.refuseFirstStart = false
-          state.childNames.delete(spec.name)
           throw new Error(`agent name "${spec.name}" is already used by another subagent you created; choose another name`)
         }
         state.activations.push({ name: spec.name, agentOptions: spec.agentOptions })
