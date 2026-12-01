@@ -297,7 +297,7 @@ test('the CEO prompt section only renders for the session root', () => {
   const root = sessionAgent()
   const worker = { ...sessionAgent(), id: 'agent-worker', root }
   const text = state.sections[0].text({ scope: root })
-  assert.match(text, /Director/)
+  assert.match(text, /Sutra Orchestra/)   // the heading names the product
   assert.match(text, /worker/i)
   // rootOf returns the same object for the root; a different agent is not a root
   assert.equal(state.sections[0].text({ scope: worker }), '')

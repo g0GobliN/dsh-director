@@ -1,6 +1,10 @@
-# dsh-director
+# Sutra Orchestra
 
 A CEO-led autonomous engineering company for DeepSeek Harness.
+
+> The product is **Sutra Orchestra**. The DSH package id is still `dsh-director`
+> until the repository rename lands; `director_*` tools and `~/.dsh/director`
+> state keep their names for compatibility. See `docs/sutra-orchestra-rename.md`.
 
 You bring the objective. The session root acts as the CEO: it inspects the
 repository, plans the work, selects specialists, delegates through one enforced

@@ -1,6 +1,15 @@
 # Changelog
 
-What changed for the people who run the Director, oldest first. Every entry names the behaviour that changed, not the file that changed.
+What changed for the people who run Sutra Orchestra, oldest first. Every entry names the behaviour that changed, not the file that changed.
+
+## Unreleased
+
+### Changed
+
+- The product is named **Sutra Orchestra**. User-facing text, the skill id and the
+  bundled board package carry the new name. The DSH package id, the `director_*`
+  tools and the `~/.dsh/director` state directory keep their current names until the
+  repository rename, as recorded in `docs/sutra-orchestra-rename.md`.
 
 ## 0.5.0
 

@@ -1,5 +1,5 @@
 /**
- * The Director skill is doctrine that ships with the plugin: the package carries
+ * The Sutra Orchestra skill is doctrine that ships with the plugin: the package carries
  * the file, the frontmatter is what a skill loader needs, and the CEO prompt
  * points at it exactly once instead of copying it.
  */
@@ -13,8 +13,8 @@ import { createCompany, readJson } from '../lib/core.js'
 import { ceoSection } from '../lib/prompt.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const skillFile = join(root, 'skills', 'director', 'SKILL.md')
-const POINTER = 'Director skill: skills/director/SKILL.md — read it before running a card'
+const skillFile = join(root, 'skills', 'sutra-orchestra', 'SKILL.md')
+const POINTER = 'Sutra Orchestra skill: skills/sutra-orchestra/SKILL.md — read it before running a card'
 
 function frontmatter(text) {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text)
@@ -41,7 +41,7 @@ test('the skill file ships inside the package', () => {
 
 test('the frontmatter names the skill and says when to use it', () => {
   const fields = frontmatter(readFileSync(skillFile, 'utf8'))
-  assert.equal(fields.name, 'director')
+  assert.equal(fields.name, 'sutra-orchestra')
   assert.ok(fields.description.length > 0, 'the description is required')
   assert.match(fields.description, /card, its plan, its stages and gates/i)
   assert.match(fields.description, /give the bots this task/)
@@ -82,10 +82,10 @@ test('the pointer names the file that ships', () => {
   const { company, dispose } = workspace()
   try {
     const text = ceoSection(company, 'session-1')
-    const line = text.split('\n').find(item => item.startsWith('Director skill:'))
+    const line = text.split('\n').find(item => item.startsWith('Sutra Orchestra skill:'))
     assert.ok(line, 'the CEO prompt carries the pointer line')
-    const relative = line.replace(/^Director skill:\s*/, '').replace(/\s+—.*$/, '')
-    assert.equal(relative, 'skills/director/SKILL.md')
+    const relative = line.replace(/^Sutra Orchestra skill:\s*/, '').replace(/\s+—.*$/, '')
+    assert.equal(relative, 'skills/sutra-orchestra/SKILL.md')
     assert.equal(existsSync(join(root, relative)), true, `the pointer names ${relative}, which must exist`)
   } finally {
     dispose()
