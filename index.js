@@ -733,13 +733,16 @@ export function apply(ctx, config = {}) {
     })
     company.logEvent('flow/step', { taskId: task.id, stage: flow.stage, verdict: verdict.verdict, action: step.action, round: step.round, findings: verdict.findings.length, evidence: evidence.entries.length }, 'controller')
     const settle = patch => company.updateTask(task.id, { flow: history, ...patch }, 'controller')
-    // A sentence is not a gate: a PASS advances only when this report recorded
-    // a command that ran and exited 0 for the stage it is closing. The merge
-    // stage is excluded because its own gate is the MERGED commit, not a
-    // verdict; completion checks the review evidence separately below.
-    // A block the reader cannot finish is not evidence either: a PASS whose
-    // bullets are half unreadable waits for a report that says what ran.
-    if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
+    // A sentence is not a gate. A stage that declares commands is measured, not
+    // believed: the executor runs each one, and its exit codes are the evidence
+    // that decides whether the card may advance. A stage that declares none
+    // falls back to the report's own EVIDENCE block, which is a claim the
+    // executor accepts only because it asked for nothing better (issue #34).
+    // The merge stage is excluded on both paths: its gate is the MERGED commit,
+    // and completion checks the review evidence separately below.
+    const commands = verifyCommands(currentStage)
+    const measuredStage = commands.length > 0 && currentStage?.gate === 'report'
+    if (verdict.verdict === 'pass' && !measuredStage && evidence.errors.length > 0) {
       settle({
         status: 'REVIEW_REQUIRED',
         blocker: `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`,
@@ -747,7 +750,7 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
-    if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
+    if (verdict.verdict === 'pass' && !measuredStage && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
       settle({
         status: 'REVIEW_REQUIRED',
         blocker: `flow: stage "${flow.stage}" reported PASS without a command that ran, so the card is waiting on evidence`,
@@ -755,12 +758,7 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
-    // A stage that declares commands is measured, not believed: the executor
-    // runs each one and records what the host reported. A stage that declares
-    // none keeps the old behaviour, so only plans that ask for measurement pay
-    // for it (issue #34).
-    const commands = verifyCommands(currentStage)
-    if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && commands.length > 0) {
+    if (verdict.verdict === 'pass' && measuredStage) {
       const measured = []
       const unmeasured = []
       for (const command of commands) {

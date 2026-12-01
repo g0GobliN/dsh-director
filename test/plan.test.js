@@ -173,3 +173,17 @@ test('nextStage returns null for an unknown id, and the readers tolerate a refus
   assert.equal(stageFor(plan, 'repair')?.gate, 'report')
   assert.equal(stageFor(plan, 'missing'), null)
 })
+
+test('only a report stage may declare commands to measure', () => {
+  for (const gate of ['verdict', 'merge']) {
+    const plan = {
+      stages: [
+        { id: 'implement', role: 'coder', gate: 'report', verify: ['npm test'] },
+        { id: 'judge', role: 'qa', gate, verify: ['npm test'] },
+      ],
+    }
+    const result = validatePlan(plan)
+    assert.equal(result.ok, false)
+    assert.match(result.errors.join('\n'), new RegExp(`stage 'judge' declares verify commands, but only a report stage can be measured`))
+  }
+})
