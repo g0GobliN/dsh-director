@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createCompany } from './lib/core.js'
-import { measuredEvidence, parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
+import { MEASURED_SOURCE, measuredEvidence, parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
 import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
@@ -26,7 +26,7 @@ import {
   stageBrief,
   stageSubject,
 } from './lib/flow.js'
-import { defaultPlan, verifyCommands } from './lib/plan.js'
+import { defaultPlan, validatePlan, verifyCommands } from './lib/plan.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
 import { dueForSweep, purgeable } from './lib/retention.js'
@@ -463,7 +463,10 @@ export function apply(ctx, config = {}) {
           id: `director-verify-${randomUUID()}`,
           name: 'bash',
           arguments: JSON.stringify({
-            command,
+            // The directory is part of the command, not a hope that the host
+            // honours `workdir`: a suite measured in the wrong tree proves
+            // nothing about the change. Quoting keeps a path with spaces whole.
+            command: cwd ? `cd '${String(cwd).replace(/'/g, `'\\''`)}' && ${command}` : command,
             ...(cwd ? { workdir: cwd } : {}),
             timeoutMs: VERIFY_TIMEOUT_MS,
             description: `Director: verify the ${stageId} stage`,
@@ -779,7 +782,16 @@ export function apply(ctx, config = {}) {
         }))
       }
       if (measured.length > 0) {
-        recordedEvidence = [...recordedEvidence, ...measured]
+        // A retry replaces the earlier measurement of the same command in the
+        // same round instead of stacking a second copy: what matters is what
+        // the last run said, and the card should not grow with every attempt.
+        recordedEvidence = [
+          ...recordedEvidence.filter(entry => !(entry.source === MEASURED_SOURCE
+            && entry.stage === flow.stage
+            && entry.round === flow.round
+            && measured.some(item => item.command === entry.command))),
+          ...measured,
+        ]
         company.updateTask(task.id, { evidence: recordedEvidence }, 'controller')
       }
       for (const item of measured) {
@@ -1102,7 +1114,15 @@ export function apply(ctx, config = {}) {
         projectId: args.projectId ?? 'default',
         sessionId: sessionIdOf(exec.agent),
         status: 'PENDING',
-        ...(args.flow === true ? { flow: { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: defaultPlan(), planErrors: [], spawned: { stage: 'implement', round: 1 } } } : {}),
+        ...(args.flow === true ? { flow: (() => {
+          // A card carries its own plan from the first moment (ADR 0001): the
+          // caller may name the stages, and a plan that does not validate is
+          // recorded with its errors instead of being silently replaced by the
+          // default, so the card can say why its own plan was refused.
+          const requested = args.plan ?? defaultPlan()
+          const checked = validatePlan(requested)
+          return { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: checked.plan ?? requested, planErrors: checked.plan ? [] : checked.errors, spawned: { stage: 'implement', round: 1 } }
+        })() } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
         provider: args.provider,

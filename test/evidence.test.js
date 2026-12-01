@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { evidenceDigest, evidenceFor, measuredEvidence, measuredPassing, parseEvidence, passingEvidence, reviewEvidence } from '../lib/evidence.js'
-import { defaultPlan, validatePlan } from '../lib/plan.js'
+import { defaultPlan, validatePlan, verifyCommands } from '../lib/plan.js'
 
 const CONTEXT = { stage: 'verify', round: 2, cwd: '/work/repo', workerId: 'qa:child-1', at: '2026-12-01T00:00:00.000Z' }
 
@@ -153,14 +153,25 @@ test('only the executor can satisfy a stage: a claim never counts as a measureme
   assert.deepEqual(measuredPassing([failed]), [])
 })
 
-test('the default plan measures the work stages and leaves the check stages unmeasured', () => {
+test('the default plan declares no commands, and a plan that declares one is measured', () => {
+  // Measurement is opt-in (issue #34): a default that ran `npm test` would make
+  // every card pay ten minutes for a suite it may not own.
   const plan = defaultPlan()
   const stage = id => plan.stages.find(item => item.id === id)
-  assert.deepEqual(stage('implement').verify, ['npm test'])
-  assert.deepEqual(stage('repair').verify, ['npm test'])
-  assert.deepEqual(stage('verify').verify, [])
-  assert.deepEqual(stage('review').verify, [])
+  assert.deepEqual(stage('implement').verify, [])
+  assert.deepEqual(stage('repair').verify, [])
   assert.equal(validatePlan(plan).ok, true)
+
+  const declared = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test', 'npm run check'] },
+      { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+      { id: 'merge', role: 'coder', gate: 'merge' },
+    ],
+  }
+  assert.equal(validatePlan(declared).ok, true)
+  assert.deepEqual(verifyCommands(declared.stages[0]), ['npm test', 'npm run check'])
+  assert.deepEqual(verifyCommands(declared.stages[1]), [])
 })
 
 test('a verify list of the wrong shape is refused and names the stage', () => {

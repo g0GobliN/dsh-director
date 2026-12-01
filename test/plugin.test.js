@@ -674,7 +674,13 @@ test('a PASS that names the command it ran advances the card and records the evi
   const spawn = toolOf(state, 'director_spawn')
   // The CEO's workspace is where the worker runs; it is not the company home.
   const agent = { ...sessionAgent('session-evidence-pass'), cwd: workspace }
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+    { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
+    { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
+    { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'merge', role: 'coder', gate: 'merge' },
+  ] } }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
   const task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
@@ -699,7 +705,7 @@ test('a PASS that names the command it ran advances the card and records the evi
   ])
   assert.match(measured[0].cwd, /director-workspace-/)
   assert.match(measured[0].at, /^\d{4}-\d{2}-\d{2}T/)
-  assert.equal(measured[0].workerId, measured[0].workerId ?? null)
+  assert.equal(typeof measured[0].workerId === 'string' || measured[0].workerId === null, true, 'the worker that ran the report is named, or the run has no worker')
   assert.match(measured[0].digest, /^[0-9a-f]{64}$/)
 })
 
@@ -707,7 +713,13 @@ test('a measured non-zero verify command holds the card and names the stage and 
   const { state } = harness({ bashExit: 1 })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-failed')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+    { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
+    { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
+    { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'merge', role: 'coder', gate: 'merge' },
+  ] } }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // The claim names a different command than the stage declares, so the card
   // is held by the measurement rather than by a contradiction.
@@ -724,7 +736,13 @@ test('a worker claim the executor measured differently holds the card and record
   const { state } = harness({ bashExit: 1 })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-contradicted')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+    { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
+    { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
+    { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'merge', role: 'coder', gate: 'merge' },
+  ] } }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
   const held = await waitFor(taskNow, now => /the executor measured/.test(now.blocker ?? ''), 'the held card')
@@ -742,7 +760,13 @@ test('a host that cannot run the verify command holds instead of advancing on a 
   const { state } = harness({ failTools: ['bash'] })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-noshell')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+    { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
+    { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
+    { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+    { id: 'merge', role: 'coder', gate: 'merge' },
+  ] } }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // The claim is well-formed and reports exit 0; a host that cannot run the
   // command still must not let that sentence advance the card.
@@ -765,13 +789,12 @@ test('a stage that declares no verify commands keeps the claim-only behaviour', 
 
   report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  // The verify stage of the default plan declares no commands: its PASS moves
-  // the card on its claimed evidence, exactly as it did before measurement.
+  // No stage of the default plan declares a command, so every stage moves on
+  // its claimed evidence, exactly as it did before measurement (issue #34).
   report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   assert.equal(task.flow.stage, 'review')
-  assert.equal(task.evidence.some(entry => entry.source === 'executor' && entry.stage === 'verify'), false)
-  assert.equal(task.evidence.some(entry => entry.source === 'executor' && entry.stage === 'implement'), true)
+  assert.equal(task.evidence.some(entry => entry.source === 'executor'), false, 'nothing was measured, because nothing was declared')
 })
 
 test('a PASS with no command that ran holds the card and names the stage', async () => {
@@ -1124,4 +1147,25 @@ test('director_spawn reply is lossless when the host returns only the child id (
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
+})
+
+test('a measured command runs in the workspace it names, not wherever the host starts', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const agent = sessionAgent('session-verify-cwd')
+  const plan = {
+    stages: [
+      { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
+      { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
+      { id: 'merge', role: 'coder', gate: 'merge' },
+    ],
+  }
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan }, { agent, signal: new AbortController().signal })
+  const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
+  state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
+
+  await waitFor(taskNow, task => task.flow.stage === 'verify', 'the verify stage')
+  // The directory travels inside the command, so a host that ignores `workdir`
+  // cannot make a suite in another tree look like proof of this one.
+  assert.equal(state.merges.some(command => /^cd '.+' && npm test$/.test(command)), true, `no pinned command among ${JSON.stringify(state.merges)}`)
 })
