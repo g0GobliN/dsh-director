@@ -281,7 +281,7 @@ export function apply(ctx, config = {}) {
           // another agent with the same (or no) worker must update its owner.
           if (transition || previous?.agentId !== agentId || previous?.workerId !== (workerId ?? null)) {
             await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) })
-            stampedCards.set(link.cardId, { status: task.status, agentId, workerId: workerId ?? null })
+            stampedCards.set(link.cardId, { status: task.status, agentId, workerId: workerId ?? null, taskId: task.id })
           }
           // Only a transition moves the clock: a repeated sync of a running card
           // must not keep resetting the start it already has.
@@ -289,17 +289,21 @@ export function apply(ctx, config = {}) {
             if (task.status === 'RUNNING') {
               await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
             } else if (TERMINAL_STATUSES.includes(task.status)) {
-              // The board's finished guard reads the completed column, so the card
-              // has to land there: a bare finishedAt leaves it in progress and the
-              // stale rule keeps firing on a card the Director already calls done.
+              // The completed column carries the finish: moving there stamps
+              // finishedAt, and the board's own guard then agrees with the
+              // Director instead of rejecting a second, redundant update.
               const columns = await kanban.ensureColumns()
               const done = columns.get('done')
               if (done) await kanbanCall('kanban_move_card', { id: link.cardId, columnId: done })
-              await kanbanCall('kanban_update_card', { id: link.cardId, finishedAt: new Date().toISOString() })
             }
           }
           if (TERMINAL_STATUSES.includes(task.status)) stampedCards.delete(link.cardId)
-        } catch (error) {
+          // A stamp is a cache of live cards, not a ledger of every card seen.
+          const live = new Set(company.listTasks().map(item => item.id))
+          for (const [cardId, entry] of stampedCards) {
+            if (entry?.taskId && !live.has(entry.taskId)) stampedCards.delete(cardId)
+          }
+      } catch (error) {
           company.logEvent('kanban/stamp-failed', { taskId: task.id, cardId: link.cardId, error: String(error?.message ?? error) }, 'director')
         }
       }
@@ -330,7 +334,11 @@ export function apply(ctx, config = {}) {
   async function heartbeatCard(cardId) {
     if (!cardId || !kanbanAgent) return
     try {
-      await kanbanCall('kanban_heartbeat', { cardId })
+      const answer = await kanbanCall('kanban_heartbeat', { cardId })
+      // A refused heartbeat means the board no longer has this card running: say
+      // so once instead of reporting progress for a clock that has stopped.
+      const ignored = typeof answer?.message === 'string' && /ignored/i.test(answer.message)
+      if (ignored) company.logEvent('kanban/heartbeat-ignored', { cardId, message: answer.message }, 'director')
     } catch (error) {
       company.logEvent('kanban/heartbeat-failed', { cardId, error: String(error?.message ?? error) }, 'director')
     }
