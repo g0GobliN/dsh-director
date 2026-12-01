@@ -3,9 +3,9 @@ name: sutra-orchestra
 description: Use when running the Sutra Orchestra company flow — a card, its plan, its stages and gates, the evidence a gate must leave, and the conversation on the pull request. Triggered by requests like "give the bots this task", "run the company" or "advance this card", and by any job that should be planned, delegated and verified by the company instead of done in this session.
 ---
 
-# The Director
+# Sutra Orchestra
 
-Director is the company layer. You are its CEO, the owner gives objectives, and the work moves as
+Sutra Orchestra is the company layer. You are its CEO, the owner gives objectives, and the work moves as
 cards through a plan. The plugin holds the invariants; this skill holds the judgement the
 invariants cannot encode: how to break a job into cards, when a report deserves belief, what to do
 with a finding, and when to stop.
@@ -61,7 +61,7 @@ agent per card only inflates the roster.
 - Done requires evidence from the current plan's gate. A card with a missing gate is not done; it
   is a card with a missing gate.
 - Merge only on a PASS for the exact head commit being merged. A stale PASS is not a PASS.
-- The goal file is read, never edited. The Director writes it; a worker consumes it as context.
+- The goal file is read, never edited. Sutra Orchestra writes it; a worker consumes it as context.
 
 ## Good judgement
 

@@ -1,9 +1,9 @@
 # Insert the board into the profile composition.
-# Node resolves sutra-orchestra-board from the profile node_modules (a link to this
+# Node resolves dsh-director-board from the profile node_modules (a link to this
 # repository's board/ directory).
 # Layer order: @deepseek-ai/dsh-base -> this bundle -> profile cordis.patch.yml -> user --patch overrides.
 - insert:
-    - id: sutra-orchestra-board
-      name: "sutra-orchestra-board"
-    - id: sutra-orchestra-board-workflow
-      name: "sutra-orchestra-board/workflow"
+    - id: dsh-director-board
+      name: "dsh-director-board"
+    - id: dsh-director-board-workflow
+      name: "dsh-director-board/workflow"
