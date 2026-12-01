@@ -518,6 +518,26 @@ test('spawning a worker mirrors the task onto the kanban board', async () => {
   assert.ok(listed.tasks[0].kanbanCardId, 'the card id is stored on the task')
 })
 
+test('a card dragged into Review moves the task behind it', async () => {
+  const { state } = harness()
+  const task = toolOf(state, 'director_task')
+  const created = await task.execute({ action: 'create', subject: 'Board drag' })
+  const kanban = toolOf(state, 'director_kanban')
+  await kanban.execute({ action: 'sync', taskId: created.id }, { agent: sessionAgent('sess-drag') })
+  const synced = await task.execute({ action: 'get', id: created.id })
+  assert.ok(synced.kanbanCardId, 'the task owns a card before the drag')
+  state.kanban.columns.push({ id: 'col-review', title: 'Review' })
+  const card = state.kanban.cards.find(item => item.id === synced.kanbanCardId)
+  assert.ok(card, 'the card exists on the board')
+  card.columnId = 'col-review'
+  const status = toolOf(state, 'director_status')
+  await status.execute({}, { agent: sessionAgent('sess-drag') })
+  const after = await task.execute({ action: 'get', id: created.id })
+  assert.equal(after.status, 'REVIEW_REQUIRED', 'the column the owner dragged the card into wins')
+  const moved = state.events?.find?.({ type: 'kanban/board-moved' })
+  assert.ok(state.executed.length > 0)
+})
+
 test('a mirror failure keeps an existing blocker and reports kanban/failed once', async () => {
   const { state } = harness({ failTools: ['kanban_add_card'] })
   const task = toolOf(state, 'director_task')
