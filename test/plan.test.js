@@ -187,3 +187,11 @@ test('only a report stage may declare commands to measure', () => {
     assert.match(result.errors.join('\n'), new RegExp(`stage 'judge' declares verify commands, but only a report stage can be measured`))
   }
 })
+
+test('a verify command may not chain a second one', () => {
+  for (const command of ['npm test; rm -rf .', 'npm test && echo ok', '`whoami`', '$(whoami)']) {
+    const result = validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify: [command] }] })
+    assert.equal(result.ok, false, command)
+    assert.match(result.errors.join('\n'), /would chain a second command/)
+  }
+})

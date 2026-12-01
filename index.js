@@ -742,7 +742,7 @@ export function apply(ctx, config = {}) {
     // and completion checks the review evidence separately below.
     const commands = verifyCommands(currentStage)
     const measuredStage = commands.length > 0 && currentStage?.gate === 'report'
-    if (verdict.verdict === 'pass' && !measuredStage && evidence.errors.length > 0) {
+    if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
       settle({
         status: 'REVIEW_REQUIRED',
         blocker: `flow: stage "${flow.stage}" reported EVIDENCE line ${evidence.errors[0].line}, which cannot be read, so the card is waiting on evidence`,
@@ -803,6 +803,15 @@ export function apply(ctx, config = {}) {
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
+      // A claim that disagrees with the measurement is a contradiction whether
+      // the run passed or failed: the record must not carry two different exit
+      // codes for one command.
+      const contradicted = measured
+        .map(item => ({
+          item,
+          claimed: evidence.entries.find(entry => entry?.command === item.command && entry?.stage === flow.stage && entry?.round === flow.round),
+        }))
+        .find(pair => pair.claimed && pair.claimed.exitCode !== pair.item.exitCode)
       const failed = measured.find(item => item.exitCode !== 0)
       if (failed) {
         // The worker may have claimed the same command passed. Then the card is
@@ -814,6 +823,14 @@ export function apply(ctx, config = {}) {
           : `flow: stage "${flow.stage}" verify command "${failed.command}" exited ${failed.exitCode}`
         company.logEvent('flow/verify-failed', { taskId: task.id, stage: flow.stage, command: failed.command, exitCode: failed.exitCode, claimed: claimed?.exitCode ?? null }, 'controller')
         settle({ status: 'REVIEW_REQUIRED', blocker })
+        void syncKanban(company.getTask(task.id), parent, 'flow')
+        return
+      }
+      if (contradicted) {
+        settle({
+          status: 'REVIEW_REQUIRED',
+          blocker: `flow: the worker reported exit ${contradicted.claimed.exitCode} for "${contradicted.item.command}" but the executor measured ${contradicted.item.exitCode}`,
+        })
         void syncKanban(company.getTask(task.id), parent, 'flow')
         return
       }
@@ -1102,6 +1119,12 @@ export function apply(ctx, config = {}) {
       if (!agent) throw new Error(`unknown agent "${args.agent}"; call director_agents to list the roster`)
       if (!agent.enabled) throw new Error(`agent "${agent.id}" is disabled`)
       if (!exec.agent) throw new Error('director_spawn requires a live agent context')
+      // A card is not started on a plan the validator refused: the caller gets
+      // the errors back and nothing runs (issue #34 review).
+      if (args.flow === true && args.plan !== undefined) {
+        const checked = validatePlan(args.plan)
+        if (!checked.ok) return { started: false, reason: 'plan-rejected', errors: checked.errors }
+      }
       const task = company.addTask({
         subject: args.subject ?? String(args.task).slice(0, 80),
         description: args.task,
