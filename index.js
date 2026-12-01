@@ -1155,6 +1155,66 @@ export function apply(ctx, config = {}) {
 
   const disposers = []
 
+  // A drag on the board is a status change, not decoration: the owner steers
+  // from the card, so a column that disagrees with the record wins. A card in
+  // "In Progress" asks for work to start rather than claiming a worker.
+  const COLUMN_STATUS = [
+    [/^todo$/i, 'QUEUED'],
+    [/^in progress$/i, 'QUEUED'],
+    [/^blocked$/i, 'BLOCKED'],
+    [/^review$/i, 'REVIEW_REQUIRED'],
+    [/^in pr$/i, 'PR_OPEN'],
+    [/^done$/i, 'COMPLETED'],
+    [/^cancelled$/i, 'CANCELLED'],
+    [/^failed$/i, 'FAILED'],
+  ]
+  let reconciling = false
+
+  /**
+   * Take a column the owner dragged a card into and apply it to the task. A
+   * running task keeps its own status: its column follows the worker, and a
+   * stray drag must not orphan a live child.
+   */
+  async function reconcileBoard(parent, reason) {
+    if (reconciling || company.config.kanban?.enabled === false || !kanbanAgent) return []
+    reconciling = true
+    try {
+      const value = await kanbanCall('kanban_get')
+      const board = value?.board ?? value
+      const titles = new Map((board?.columns ?? []).map(column => [column.id, column.title ?? column.name ?? '']))
+      const cards = board?.cards ?? []
+      const moved = []
+      for (const task of company.listTasks()) {
+        // A running task owns its column, and a finished one is history: a
+        // stale card must never reopen work the record already closed.
+        if (!task.kanbanCardId || ['RUNNING', 'COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status)) continue
+        const card = cards.find(item => item?.id === task.kanbanCardId)
+        if (!card) continue
+        const title = String(titles.get(card.columnId) ?? '').trim()
+        const match = COLUMN_STATUS.find(([pattern]) => pattern.test(title))
+        if (!match) continue
+        const status = match[1]
+        if (status === task.status) continue
+        company.updateTask(task.id, {
+          status,
+          blocker: status === 'BLOCKED' ? (task.blocker ?? 'blocked on the board') : null,
+        }, 'board')
+        company.logEvent('kanban/board-moved', { taskId: task.id, cardId: task.kanbanCardId, from: task.status, to: status, column: title, reason }, 'board')
+        moved.push({ taskId: task.id, from: task.status, to: status })
+      }
+      for (const item of moved) {
+        const task = company.getTask(item.taskId)
+        if (task) await syncKanban(task, parent, 'board')
+      }
+      return moved
+    } catch (error) {
+      company.logEvent('kanban/reconcile-failed', { reason: String(error?.message ?? error) }, 'board')
+      return []
+    } finally {
+      reconciling = false
+    }
+  }
+
   disposers.push(tool({
     name: 'director_status',
     description: 'Read the live company state: worker limit, active and available slots, queue, tasks by status, roster, models and recent decisions. Use this before asking the owner anything about progress.',
@@ -1174,6 +1234,7 @@ export function apply(ctx, config = {}) {
       // `status` is the CEO's periodic look at the company, so it is a natural
       // place to collect expired cards; the sweep throttles itself.
       await sweepTasks('status', exec?.agent ?? null)
+      await reconcileBoard(exec?.agent ?? null, 'status')
       company.reconcileWorkers()
       const stats = company.stats()
       const result = {
@@ -1268,6 +1329,7 @@ export function apply(ctx, config = {}) {
       // Pump runs after every worker finish, so the clock check keeps the
       // purge scan off the common path while still catching a quiet hour.
       await sweepTasks('pump', exec.agent)
+      await reconcileBoard(exec.agent, 'pump')
       company.reconcileWorkers()
       const started = []
       const budget = Math.max(1, Math.min(8, Number(args?.limit ?? company.availableSlots())))
