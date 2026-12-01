@@ -1478,20 +1478,10 @@ export function apply(ctx, config = {}) {
 
   // ------------------------------------------------------------- control center
 
-  const legacyPrefixSeen = new Set()
-
   const route = async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
-      if (url.pathname.startsWith('/director/api')) {
-        // The old prefix stays for one release, but its use has to be observable
-        // before it can be removed: one event per path per process.
-        if (!legacyPrefixSeen.has(url.pathname)) {
-          legacyPrefixSeen.add(url.pathname)
-          company.logEvent('api/deprecated-prefix', { path: url.pathname }, 'controller')
-        }
-      }
-      const path = url.pathname.replace(/^\/(?:director|sutra-orchestra)\/api\/?/, '')
+      const path = url.pathname.replace(/^\/sutra-orchestra\/api\/?/, '')
       if (req.method === 'GET' && (path === 'state' || path === '')) {
         return json(res, 200, {
           stats: company.stats(),
@@ -1561,13 +1551,11 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  for (const prefix of ['/sutra-orchestra/api', '/director/api']) {
-    ctx.effect(() => ctx.webServer.register({
-      kind: 'prefix',
-      path: prefix,
-      handler: (req, res) => { void route(req, res) },
-    }), `sutra-orchestra: control center api ${prefix}`)
-  }
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'prefix',
+    path: '/sutra-orchestra/api',
+    handler: (req, res) => { void route(req, res) },
+  }), 'sutra-orchestra: control center api')
 
   ctx.effect(() => () => {
     for (const dispose of disposers) {

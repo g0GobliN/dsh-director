@@ -214,9 +214,7 @@ test('the plugin registers its tools, prompt section, events and HTTP route', ()
   assert.ok(state.handlers.has('agent/created'))
   assert.ok(state.handlers.has('subagent/end'))
   assert.equal(state.routes[0].kind, 'prefix')
-  const prefixes = state.routes.map(entry => entry.path)
-  assert.equal(prefixes.includes('/sutra-orchestra/api'), true, 'the new prefix is registered')
-  assert.equal(prefixes.includes('/director/api'), true, 'the old prefix keeps working for one release')
+  assert.deepEqual(state.routes.map(entry => entry.path), ['/sutra-orchestra/api'], 'the control center answers on one prefix only')
 })
 
 test('every renamed tool keeps its old name as a documented alias', () => {
@@ -481,16 +479,16 @@ test('the HTTP route serves state and applies a config write', async () => {
     Promise.resolve(route.handler(req, res)).catch(reject)
   })
 
-  const stateResponse = await call('GET', '/director/api/state')
+  const stateResponse = await call('GET', '/sutra-orchestra/api/state')
   assert.equal(stateResponse.status, 200)
   assert.equal(stateResponse.body.stats.company.maxWorkers, 2)
 
-  const write = await call('POST', '/director/api/config', { patch: { maxWorkers: 3, mergePolicy: 'auto-after-checks' } })
+  const write = await call('POST', '/sutra-orchestra/api/config', { patch: { maxWorkers: 3, mergePolicy: 'auto-after-checks' } })
   assert.equal(write.status, 200)
   assert.equal(write.body.config.maxWorkers, 3)
   assert.equal(write.body.config.mergePolicy, 'auto-after-checks')
 
-  const bad = await call('POST', '/director/api/config', { patch: { maxWorkers: 0 } })
+  const bad = await call('POST', '/sutra-orchestra/api/config', { patch: { maxWorkers: 0 } })
   assert.equal(bad.status, 400)
 })
 
@@ -536,7 +534,7 @@ test('a mirror failure keeps an existing blocker and reports kanban/failed once'
   assert.match(after.blocker, /kanban-mirror/, 'the mirror failure is appended, not substituted')
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
-  const request = { method: 'GET', url: '/director/api/state' }
+  const request = { method: 'GET', url: '/sutra-orchestra/api/state' }
   await route.handler(request, response)
   let payload
   try {
@@ -603,7 +601,7 @@ test('the API rejects a body that is not a JSON object', async () => {
   const request = async body => {
     const stream = Readable.from([Buffer.from(body)])
     stream.method = 'POST'
-    stream.url = '/director/api/config'
+    stream.url = '/sutra-orchestra/api/config'
     await route.handler(stream, response)
     await new Promise(resolve => setTimeout(resolve, 10))
   }
@@ -618,7 +616,7 @@ test('the state route carries kanban and improvement sections', async () => {
   const { state } = harness()
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
-  await route.handler({ method: 'GET', url: '/director/api/state' }, response)
+  await route.handler({ method: 'GET', url: '/sutra-orchestra/api/state' }, response)
   const payload = JSON.parse(response.body)
   assert.equal(payload.kanban.enabled, true)
   assert.equal(payload.kanban.boardTitle, 'Director')

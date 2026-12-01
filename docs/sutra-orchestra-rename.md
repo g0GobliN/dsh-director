@@ -12,6 +12,7 @@ half-applied.
 | Skill id and directory | `skills/director/`, `name: director` | `skills/sutra-orchestra/`, `name: sutra-orchestra` |
 | Bundled board package | `dsh-director-board` | `sutra-orchestra-board` |
 | Board composition ids | `dsh-director-board*` | `sutra-orchestra-board*` |
+| Control-center API | `/director/api` | `/sutra-orchestra/api` |
 | Pointer injected into a CEO turn | `Director skill: skills/director/SKILL.md …` | `Sutra Orchestra skill: skills/sutra-orchestra/SKILL.md …` |
 
 Renaming the skill directory is what makes `sutra-orchestra` appear in the skill
