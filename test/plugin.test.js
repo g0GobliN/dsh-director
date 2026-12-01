@@ -610,7 +610,7 @@ test('a flow card walks implement, verify, repair, review and the merge stage wi
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-flow')
   const exec = { agent, signal: new AbortController().signal }
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, exec)
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, exec)
   assert.equal(started.queued, false)
 
   // The stage hand-off awaits a worker start, so give the event loop room
@@ -674,7 +674,7 @@ test('a PASS that names the command it ran advances the card and records the evi
   const spawn = toolOf(state, 'director_spawn')
   // The CEO's workspace is where the worker runs; it is not the company home.
   const agent = { ...sessionAgent('session-evidence-pass'), cwd: workspace }
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed', plan: { stages: [
     { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
     { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
     { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
@@ -713,7 +713,7 @@ test('a measured non-zero verify command holds the card and names the stage and 
   const { state } = harness({ bashExit: 1 })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-failed')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed', plan: { stages: [
     { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
     { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
     { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
@@ -736,7 +736,7 @@ test('a worker claim the executor measured differently holds the card and record
   const { state } = harness({ bashExit: 1 })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-contradicted')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed', plan: { stages: [
     { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
     { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
     { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
@@ -760,7 +760,7 @@ test('a host that cannot run the verify command holds instead of advancing on a 
   const { state } = harness({ failTools: ['bash'] })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-noshell')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan: { stages: [
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed', plan: { stages: [
     { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] },
     { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] },
     { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] },
@@ -821,7 +821,7 @@ test('a PASS whose evidence block cannot be read holds the card and names the li
   const workspace = join(home, 'workspace')
   const spawn = toolOf(state, 'director_spawn')
   const agent = { ...sessionAgent('session-evidence-malformed'), cwd: workspace }
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // One readable bullet does not make a half-unreadable block evidence.
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm test\n\nDIRECTOR-VERDICT: PASS' }] })
@@ -854,7 +854,7 @@ test('a trusted review pass pins the head, the merge stage spends the allowance,
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-merge')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
   assert.equal(task.flow.stage, 'review')
 
@@ -888,7 +888,7 @@ test('a comment the implementer posted on the pull request carries the card to m
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-voice')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const settle = async () => { await new Promise(resolve => setTimeout(resolve, 120)); await new Promise(resolve => setImmediate(resolve)) }
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
@@ -912,7 +912,7 @@ test('a comment GitHub reports on the pull request unblocks a card with no recor
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-voice-github')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -939,7 +939,7 @@ test('a failed pull-request lookup blocks on the lookup, not on silence', async 
   const { state } = harness({ ghUnavailable: true })
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-voice-unverifiable')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -960,7 +960,7 @@ test('a comment on another pull request does not satisfy the merge gate', async 
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-voice-wrong')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
@@ -980,7 +980,7 @@ test('a merge the remote never recorded is held, not completed', async () => {
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-unmerged')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
@@ -1000,7 +1000,7 @@ test('a merge reported at another commit than GitHub recorded is held', async ()
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-wrong-sha')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
@@ -1016,7 +1016,7 @@ test('a merge from a different head than the reviewed one is held', async () => 
   const { state, home } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-moved-head')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
@@ -1035,7 +1035,7 @@ test('a MERGED line for a pull request GitHub never merged does not complete the
   state.gh = { state: 'OPEN', mergeCommit: null }
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-fake-merge')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task, taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(task), 'Reviewed the diff.\n\nHEAD-SHA: abababababababababababababababababababab\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
@@ -1052,7 +1052,7 @@ test('a trusted review pass that names no head commit blocks the card instead of
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-no-head')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const { task: reviewed, taskNow, report, checkerOf } = await walkToReview(state, started)
 
   report(checkerOf(await taskNow()), 'Reviewed the diff.\n\nhttps://github.com/g0GobliN/dsh-director/pull/99\nPR-COMMENT: https://github.com/g0GobliN/dsh-director/pull/99#issuecomment-1\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
@@ -1070,7 +1070,7 @@ test('a queued flow card binds the worker that finally runs it', async () => {
   const blockerA = await spawn.execute({ agent: 'coder', task: 'Hold one' }, exec)
   const blockerB = await spawn.execute({ agent: 'qa', task: 'Hold two' }, exec)
   assert.equal(blockerB.queued, false)
-  const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true }, exec)
+  const queuedFlow = await spawn.execute({ agent: 'coder', task: 'Queued flow work', subject: 'Queued flow', flow: true, measure: 'claimed' }, exec)
   assert.equal(queuedFlow.queued, true)
 
   // The stage hand-off awaits a worker start, so give the event loop room
@@ -1164,7 +1164,7 @@ test('a measured command runs in the workspace it names, not wherever the host s
       { id: 'merge', role: 'coder', gate: 'merge' },
     ],
   }
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan }, { agent, signal: new AbortController().signal })
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed', plan }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
 

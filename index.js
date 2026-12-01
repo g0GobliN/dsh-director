@@ -1162,7 +1162,7 @@ export function apply(ctx, config = {}) {
           // caller may name the stages, and a plan that does not validate is
           // recorded with its errors instead of being silently replaced by the
           // default, so the card can say why its own plan was refused.
-          const requested = args.plan ?? defaultPlan()
+          const requested = args.plan ?? defaultPlan(company.config.flow?.verify)
           const checked = validatePlan(requested)
           return { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: checked.plan ?? requested, planErrors: checked.plan ? [] : checked.errors, measure: args.measure ?? 'measured', spawned: { stage: 'implement', round: 1 } }
         })() } : {}),

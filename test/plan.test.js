@@ -26,13 +26,19 @@ test('the default plan is implement, verify, repair, review and merge in that or
 
 test('the default plan carries the stage shape and today\'s gates', () => {
   const [implement, verify, repair, review, merge] = defaultPlan().stages
-  // No stage declares a command by default: measurement is opt-in, and a card
-  // that wants the executor to run something says so in its own plan (#34).
-  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] })
+  // No stage declares a command by default: the caller passes the commands it
+  // wants (company.config.flow.verify), and a card that measures says so (#34).
+  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: [] })
   assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
-  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] })
+  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: [] })
   assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
   assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'merge' })
+})
+
+test('the default plan takes the verify commands the company configures', () => {
+  const [implement, , repair] = defaultPlan(['npm test', ' npm run check ', '']).stages
+  assert.deepEqual(implement.verify, ['npm test', 'npm run check'])
+  assert.deepEqual(repair.verify, ['npm test', 'npm run check'])
 })
 
 test('STAGE_SHAPE documents the fields, roles and gates', () => {

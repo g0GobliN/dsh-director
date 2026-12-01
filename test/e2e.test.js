@@ -233,7 +233,7 @@ test('one card walks implement, verify, review, merge and Done with no CEO turn'
   state.gh = { state: 'MERGED', headRefOid: HEAD, mergeCommit: { oid: MERGE } }
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute(
-    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true },
+    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' },
     execOf('session-e2e-chain'),
   )
   assert.equal(started.queued, false)
@@ -308,7 +308,7 @@ test('a review PASS without a pull-request comment is held, and a matching DIREC
   state.gh = { state: 'MERGED', headRefOid: HEAD, mergeCommit: { oid: MERGE } }
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute(
-    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true },
+    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' },
     execOf('session-e2e-unexplained'),
   )
   let walked = await walkToReview(state, started)
@@ -330,7 +330,7 @@ test('a review PASS without a pull-request comment is held, and a matching DIREC
   // Scenario two: the reviewer said nothing, but GitHub reports a comment by the
   // worker that names this card; the card is not blocked on a fact GitHub knows.
   const second = await spawn.execute(
-    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true },
+    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' },
     execOf('session-e2e-explained'),
   )
   walked = await walkToReview(state, second)
@@ -363,7 +363,7 @@ test('a merge GitHub records at a different head is held without a mergeCommit',
   state.gh = { state: 'MERGED', headRefOid: HEAD, mergeCommit: { oid: MERGE } }
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute(
-    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true },
+    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' },
     execOf('session-e2e-head-moved'),
   )
   const { task, taskNow, report } = await walkToReview(state, started)
@@ -404,7 +404,7 @@ test('an implement FAIL hands the card to a repair round on the coder, then PASS
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute(
-    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true },
+    { agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, measure: 'claimed' },
     execOf('session-e2e-repair'),
   )
   const taskNow = taskNowOf(state, started.taskId)
