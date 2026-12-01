@@ -534,8 +534,25 @@ test('a card dragged into Review moves the task behind it', async () => {
   await status.execute({}, { agent: sessionAgent('sess-drag') })
   const after = await task.execute({ action: 'get', id: created.id })
   assert.equal(after.status, 'REVIEW_REQUIRED', 'the column the owner dragged the card into wins')
-  const moved = state.events?.find?.({ type: 'kanban/board-moved' })
-  assert.ok(state.executed.length > 0)
+  const resync = state.executed.filter(call => call.name === 'kanban_move_card').at(-1)
+  assert.ok(resync, 'the card is re-synced after the drag')
+  assert.equal(resync.args.columnId, 'col-review', 'the re-sync keeps the column the owner chose')
+})
+
+test('a finished task is never reopened by a stale card', async () => {
+  const { state } = harness()
+  const task = toolOf(state, 'director_task')
+  const created = await task.execute({ action: 'create', subject: 'Already done' })
+  const kanban = toolOf(state, 'director_kanban')
+  await kanban.execute({ action: 'sync', taskId: created.id }, { agent: sessionAgent('sess-stale') })
+  await task.execute({ action: 'update', id: created.id, status: 'COMPLETED' })
+  const closed = await task.execute({ action: 'get', id: created.id })
+  const card = state.kanban.cards.find(item => item.id === closed.kanbanCardId)
+  card.columnId = state.kanban.columns.find(column => column.title === 'In Progress')?.id ?? card.columnId
+  const status = toolOf(state, 'director_status')
+  await status.execute({}, { agent: sessionAgent('sess-stale') })
+  const after = await task.execute({ action: 'get', id: created.id })
+  assert.equal(after.status, 'COMPLETED', 'a closed task stays closed')
 })
 
 test('a mirror failure keeps an existing blocker and reports kanban/failed once', async () => {

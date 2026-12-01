@@ -1185,7 +1185,9 @@ export function apply(ctx, config = {}) {
       const cards = board?.cards ?? []
       const moved = []
       for (const task of company.listTasks()) {
-        if (!task.kanbanCardId || task.status === 'RUNNING') continue
+        // A running task owns its column, and a finished one is history: a
+        // stale card must never reopen work the record already closed.
+        if (!task.kanbanCardId || ['RUNNING', 'COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status)) continue
         const card = cards.find(item => item?.id === task.kanbanCardId)
         if (!card) continue
         const title = String(titles.get(card.columnId) ?? '').trim()
