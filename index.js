@@ -236,29 +236,39 @@ export function apply(ctx, config = {}) {
       staleAfterMs: policy.staleAfterMs,
     })
     const purged = []
-    for (const entry of purge) {
-      const task = company.getTask(entry.id)
-      if (!task) continue
-      company.deleteTask(entry.id)
-      if (task.kanbanCardId) {
-        try {
-          await kanban.deleteCard(task.kanbanCardId)
-        } catch (error) {
-          // The record is already gone; a board that refuses the delete must
-          // not stop the sweep for every other card.
-          company.logEvent('kanban/failed', { taskId: entry.id, cardId: task.kanbanCardId, reason: 'retention', error: String(error?.message ?? error) }, 'director')
+    try {
+      for (const entry of purge) {
+        const task = company.getTask(entry.id)
+        if (!task) continue
+        if (task.kanbanCardId) {
+          // The record and the card live in different stores, so the card goes
+          // first. Without a live agent the bridge cannot reach the board: keep
+          // the record and let a later pump/status sweep with one delete both.
+          // If the board refuses, the record also stays so the card is not
+          // orphaned on the board with no way to find it again.
+          if (!kanbanAgent) continue
+          try {
+            await kanban.deleteCard(task.kanbanCardId)
+          } catch (error) {
+            company.logEvent('kanban/failed', { taskId: entry.id, cardId: task.kanbanCardId, reason: 'retention', error: String(error?.message ?? error) }, 'director')
+            continue
+          }
         }
+        if (!company.deleteTask(entry.id).deleted) continue
+        purged.push({ id: entry.id, reason: entry.reason, idleMs: entry.idleMs })
       }
-      purged.push({ id: entry.id, reason: entry.reason, idleMs: entry.idleMs })
+      if (purged.length > 0) {
+        company.logEvent('tasks/purged', {
+          reason,
+          ids: purged.map(entry => entry.id),
+          idleMs: Object.fromEntries(purged.map(entry => [entry.id, entry.idleMs])),
+        }, 'controller')
+      }
+    } finally {
+      // The clock must move even when one card failed, otherwise the throttle
+      // would retry the failed card on every pump/status call.
+      company.markSwept(Date.now())
     }
-    if (purged.length > 0) {
-      company.logEvent('tasks/purged', {
-        reason,
-        ids: purged.map(entry => entry.id),
-        idleMs: Object.fromEntries(purged.map(entry => [entry.id, entry.idleMs])),
-      }, 'controller')
-    }
-    company.markSwept(Date.now())
     return { skipped: null, purged }
   }
 

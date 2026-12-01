@@ -44,6 +44,10 @@ test('a 47h-old Done card is kept', () => {
   assert.deepEqual(decision.purge, [])
   assert.equal(decision.keep, 1)
   assert.equal(lastTouched(task), NOW - 47 * HOUR)
+  // A card that cannot be dated is never deleted: deleting what cannot be
+  // dated risks deleting what is still in use.
+  const undated = { id: 'undated', status: 'COMPLETED' }
+  assert.deepEqual(purgeable([undated], { now: NOW }), { purge: [], keep: 1 })
 })
 
 test('a 96h-old PENDING card is purged', () => {
@@ -88,7 +92,13 @@ test('a purge writes one tasks/purged event and deletes the record and its card'
       async execute({ calls }) {
         return {
           results: calls.map(call => {
-            const args = JSON.parse(call.arguments)
+            let args = {}
+            try {
+              args = JSON.parse(call.arguments)
+            } catch {
+              // A malformed payload is a test bug, not a reason to crash the
+              // fake host; the assertion below will report the missing call.
+            }
             state.executed.push({ name: call.name, args })
             return {
               callId: call.id,
@@ -127,6 +137,14 @@ test('a purge writes one tasks/purged event and deletes the record and its card'
 
   const status = state.tools.find(tool => tool.name === 'director_status')
   assert.ok(status, 'director_status is registered')
+  // No agent means no way to reach the board: the record and its card stay put
+  // rather than deleting the record and orphaning the card.
+  await status.execute({}, {})
+  assert.ok(company.getTask(task.id), 'a carded record waits for a live agent')
+  assert.equal(state.executed.length, 0, 'no board call happened without an agent')
+  assert.equal(company.listEvents().filter(event => event.type === 'tasks/purged').length, 0)
+
+  company.markSwept(0)
   await status.execute({}, { agent })
   // A second status right after is throttled, so the event count stays one
   // and the check also proves the throttle is wired, not just exported.
