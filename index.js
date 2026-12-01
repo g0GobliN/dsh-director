@@ -765,7 +765,10 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
-    if (verdict.verdict === 'pass' && !measuredStage && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
+    // Every stage that reports a PASS states what it ran, measured or not: the
+    // executor's run is the evidence that decides, and the report names the
+    // command so the two can be compared instead of drifting apart.
+    if (verdict.verdict === 'pass' && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
       settle({
         status: 'REVIEW_REQUIRED',
         blocker: `flow: stage "${flow.stage}" reported PASS without a command that ran, so the card is waiting on evidence`,
