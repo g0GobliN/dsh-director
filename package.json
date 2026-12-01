@@ -1,6 +1,6 @@
 {
-  "name": "dsh-director",
-  "version": "0.5.1",
+  "name": "sutra-orchestra",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Director: a CEO-led autonomous engineering company for DeepSeek Harness with a configurable global worker pool, dynamic specialists, task board, memory scopes and a Company Control Center.",

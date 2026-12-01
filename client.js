@@ -2,7 +2,7 @@
  * Director — Company Control Center (browser half).
  *
  * Renders inside the Settings surface as its own section and talks to the host
- * over the same-origin `/director/api` routes. Every control writes through to
+ * over the same-origin `/sutra-orchestra/api` routes. Every control writes through to
  * the persisted company state; nothing here is display-only.
  */
 window.__ModuleLoader__.load({
@@ -12,7 +12,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useCallback, useEffect, useMemo, useState } = React
 
-    const API = '/director/api'
+    const API = '/sutra-orchestra/api'
     const C = {
       bg: 'var(--dsw-alias-bg-elevated, #16181d)',
       panel: 'var(--dsw-alias-bg-base, #0f1115)',

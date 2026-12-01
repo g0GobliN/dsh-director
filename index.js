@@ -1040,13 +1040,34 @@ export function apply(ctx, config = {}) {
     // class instance again (issue #7).
     const execute = definition.execute
     if (typeof execute !== 'function') throw new TypeError(`tool "${definition.name}" has no execute function`)
-    const dispose = ctx.tools.register({
+    const register = (name, description) => ctx.tools.register({
       ...definition,
+      name,
+      description,
       async execute(args, exec) {
         return jsonSafe(await execute.call(definition, args, exec))
       },
     })
-    return dispose
+    // The product is Sutra Orchestra; `director_*` stays as a deprecated alias for
+    // one release so an operator's habits and a running session keep working.
+    const LEGACY_PREFIX = 'director_'
+    const PRIMARY_PREFIX = 'orchestra_'
+    const primary = definition.name.startsWith(LEGACY_PREFIX)
+      ? PRIMARY_PREFIX + definition.name.slice(LEGACY_PREFIX.length)
+      : definition.name
+    const disposals = [register(primary, primary === definition.name ? definition.description : definition.description.replace(/^Director\b/, 'Sutra Orchestra'))]
+    if (primary !== definition.name) {
+      disposals.push(register(definition.name, `Deprecated alias of ${primary}. ${definition.description}`))
+    }
+    return () => {
+      for (const dispose of disposals) {
+        try {
+          dispose()
+        } catch {
+          // A tool disposal must not block the others.
+        }
+      }
+    }
   }
 
   const disposers = []
@@ -1460,7 +1481,7 @@ export function apply(ctx, config = {}) {
   const route = async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
-      const path = url.pathname.replace(/^\/director\/api\/?/, '')
+      const path = url.pathname.replace(/^\/sutra-orchestra\/api\/?/, '')
       if (req.method === 'GET' && (path === 'state' || path === '')) {
         return json(res, 200, {
           stats: company.stats(),
@@ -1532,9 +1553,9 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
-    path: '/director/api',
+    path: '/sutra-orchestra/api',
     handler: (req, res) => { void route(req, res) },
-  }), 'dsh-director: control center api')
+  }), 'sutra-orchestra: control center api')
 
   ctx.effect(() => () => {
     for (const dispose of disposers) {

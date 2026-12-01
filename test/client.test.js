@@ -91,5 +91,5 @@ test('the page component fetches live state and renders its tabs once loaded', a
   // already asked the host for real state — no static fixture.
   assert.match(JSON.stringify(tree), /Loading the company/)
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(calls.some(call => call.url === '/director/api/state'), true)
+  assert.equal(calls.some(call => call.url === '/sutra-orchestra/api/state'), true)
 })

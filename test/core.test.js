@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCompany, readJson } from '../lib/core.js'
+import { createCompany, migrateHome, readJson } from '../lib/core.js'
 import { jsonSafe } from '../lib/json.js'
 import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
@@ -653,5 +653,24 @@ test('a scope-level memory entry keeps its path for a missing id (issue #7)', ()
     assert.equal(company.readMemory('project'), 'second')
   } finally {
     dispose()
+  }
+})
+
+test('the state directory migrates once and leaves the old tree alone', () => {
+  const home = mkdtempSync(join(tmpdir(), 'sutra-orchestra-migrate-'))
+  try {
+    const old = join(home, 'director')
+    mkdirSync(join(old, 'tasks'), { recursive: true })
+    writeFileSync(join(old, 'tasks', 'task_1.json'), JSON.stringify({ id: 'task_1' }))
+    const moved = migrateHome(old, join(home, 'sutra-orchestra'))
+    assert.equal(moved, join(home, 'sutra-orchestra'))
+    assert.equal(existsSync(join(moved, 'tasks', 'task_1.json')), true, 'the cards came across')
+    assert.equal(existsSync(join(old, 'tasks', 'task_1.json')), true, 'the old tree stays as a fallback')
+    assert.deepEqual(readdirSync(join(moved, '..')).filter(name => name.includes('partial')), [], 'no partial copy is left behind')
+    writeFileSync(join(moved, 'after.txt'), 'x')
+    assert.equal(migrateHome(old, join(home, 'sutra-orchestra')), join(home, 'sutra-orchestra'))
+    assert.equal(existsSync(join(moved, 'after.txt')), true, 'an existing target is never overwritten')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
   }
 })
