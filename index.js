@@ -16,6 +16,7 @@ import {
   agentForStage,
   flowOf,
   headShaOf,
+  hostSignal,
   mergeShaOf,
   nextStep,
   parseVerdict,
@@ -437,7 +438,7 @@ export function apply(ctx, config = {}) {
         name: agentName(agent.id),
         prompt: [{ type: 'text', text: workerPrompt(company, agent, task) }],
         parent: parentAgent,
-        signal,
+        ...hostSignal(signal, reason => company.logEvent('worker/signal-ignored', { reason, taskId: task.id }, 'controller')),
         delivery: 'parent',
         ...(model.options === undefined ? {} : { agentOptions: model.options }),
       })
