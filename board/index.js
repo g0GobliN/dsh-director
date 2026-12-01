@@ -95,6 +95,12 @@ const isDueDate = (value) => {
 // compare without parsing. A card carries a start while it is being worked on and a
 // finish once it reaches the completion column; Director writes both through the tools.
 const TIMING_FIELDS = ['startedAt', 'lastHeartbeatAt', 'finishedAt']
+
+// A column ends a card's clock when it means the work is over: the board's own
+// completion column, plus the Director columns that end a card without
+// finishing it. Without this a cancelled card kept counting time forever.
+const TERMINAL_COLUMN_TITLE = /^(cancelled|failed)$/i
+const isTerminalColumn = (board, column) => Boolean(column) && (column.id === board.completedColumnId || TERMINAL_COLUMN_TITLE.test(String(column.title)))
 const WORKER_FIELDS = ['agentId', 'workerId']
 const isCanonicalIso = (value) =>
   typeof value === 'string' && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
@@ -884,7 +890,7 @@ export function apply(ctx) {
             if (!col || col.title !== ACTIVE_COLUMN_TITLE) return result({ error: 'startedAt can only be set on a card in "' + ACTIVE_COLUMN_TITLE + '"' })
           }
           if (a.finishedAt !== undefined && a.finishedAt !== null) {
-            if (card.columnId !== board.completedColumnId) return result({ error: 'finishedAt can only be set on a card in the completed list' })
+            if (!isTerminalColumn(board, findColumn(board, card.columnId))) return result({ error: 'finishedAt can only be set on a card in a terminal list' })
           }
           const before = {
             title: card.title,
@@ -969,10 +975,11 @@ export function apply(ctx) {
         const fromCol = findColumn(board, card.columnId)
         const fromTitle = fromCol ? fromCol.title : String(card.columnId)
         const changedColumn = card.columnId !== target.id
+        const terminal = isTerminalColumn(board, target)
         board.cards = board.cards.filter((c) => c.id !== card.id)
         const at = new Date().toISOString()
         const entering = changedColumn ? target.title : null
-        if (changedColumn) card.completedAt = target.id === board.completedColumnId ? at : null
+        if (changedColumn) card.completedAt = terminal ? at : null
         card.columnId = target.id
         if (entering === ACTIVE_COLUMN_TITLE) {
           if (!card.startedAt) card.startedAt = at
@@ -980,14 +987,14 @@ export function apply(ctx) {
         } else if (entering === OPEN_COLUMN_TITLE) {
           card.startedAt = null
           card.lastHeartbeatAt = null
-        } else if (entering && target.id !== board.completedColumnId) {
+        } else if (entering && !terminal) {
           // A card parked in Review or Blocked is not running, so its clock stops
           // here; it restarts only when work resumes in the active column.
           card.startedAt = null
           card.lastHeartbeatAt = null
         }
         if (changedColumn) {
-          card.finishedAt = target.id === board.completedColumnId ? card.completedAt : null
+          card.finishedAt = terminal ? card.completedAt : null
         }
         const inCol = board.cards.filter((c) => c.columnId === target.id)
         const toIndex = typeof a.toIndex === 'number' && Number.isFinite(a.toIndex)

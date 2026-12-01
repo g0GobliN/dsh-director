@@ -294,10 +294,11 @@ export function apply(ctx, config = {}) {
               // Director instead of rejecting a second, redundant update. A
               // cancelled or failed card is not a completed one: it lands in
               // its own column, never in Done.
-              const target = task.status === 'COMPLETED' ? 'done' : 'cancelled'
+              const target = task.status === 'COMPLETED' ? 'done' : task.status === 'CANCELLED' ? 'cancelled' : 'failed'
               const columns = await kanban.ensureColumns()
               const columnId = columns.get(target)
               if (columnId) await kanbanCall('kanban_move_card', { id: link.cardId, columnId })
+              else company.logEvent('kanban/column-missing', { taskId: task.id, target }, 'director')
             }
           }
           if (TERMINAL_STATUSES.includes(task.status)) stampedCards.delete(link.cardId)
@@ -1624,7 +1625,7 @@ export function apply(ctx, config = {}) {
   // The workflow columns in the order the panel draws them. A read must not
   // create one: a GET that writes turns every refresh into a board mutation,
   // and the first sync is the step that bootstraps an empty board.
-  const BOARD_COLUMNS = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled']
+  const BOARD_COLUMNS = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed']
 
   async function directorBoard() {
     // The route reads with the agent a Director turn already proved live; it must

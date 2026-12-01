@@ -26,7 +26,7 @@ const temp = prefix => {
 
 const BOARD_FILE = '.dsh-kanban.json'
 const iso = ms => new Date(ms).toISOString()
-const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled']
+const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed']
 
 // ---- the board plugin, against a real directory ----------------------------
 
@@ -168,7 +168,7 @@ test('updateCard refuses a start outside In Progress and a finish outside Done',
 
   const finishOutside = await run('kanban_update_card', { id: created.cardId, finishedAt: iso(Date.now()) })
   assert.equal(finishOutside.ok, false)
-  assert.match(finishOutside.message, /finishedAt can only be set on a card in the completed list/)
+  assert.match(finishOutside.message, /finishedAt can only be set on a card in a terminal list/)
 })
 
 test('a comment is stored on the card and reported in the summary', async () => {
@@ -344,7 +344,7 @@ test('the board endpoint answers the seven columns in workflow order', async () 
   assert.equal(answer.status, 200)
   assert.equal(answer.body.ok, true)
   assert.deepEqual(answer.body.columns.map(column => column.title), SEVEN)
-  assert.deepEqual(answer.body.columns.map(column => column.order), [0, 1, 2, 3, 4, 5, 6])
+  assert.deepEqual(answer.body.columns.map(column => column.order), [0, 1, 2, 3, 4, 5, 6, 7])
   assert.ok(Number.isFinite(Date.parse(answer.body.fetchedAt)))
 })
 
@@ -443,6 +443,19 @@ test('reading the board never creates a column', async () => {
   assert.equal(answer.status, 200)
   assert.equal(answer.body.ok, true)
   assert.deepEqual(answer.body.columns.map(column => column.title), SEVEN)
-  assert.deepEqual(answer.body.columns.map(column => column.id), [null, null, null, null, null, null, null])
+  assert.deepEqual(answer.body.columns.map(column => column.id), [null, null, null, null, null, null, null, null])
   assert.equal(kanban.columns.length, 0, 'a read must not mutate the board')
+})
+
+test('a card moved to Cancelled or Failed stops its clock', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  await run('kanban_add_column', { title: 'Cancelled' })
+  const withCancelled = (await run('kanban_get')).board
+  const cancelledId = listOf(withCancelled, 'Cancelled').id
+  const created = await run('kanban_add_card', { title: 'Dropped', columnId: listOf(withCancelled, 'In Progress').id })
+  const moved = cardOf((await run('kanban_move_card', { id: created.cardId, columnId: cancelledId })).board, created.cardId)
+  assert.ok(Number.isFinite(Date.parse(moved.finishedAt)), 'a cancelled card is over, so its clock stops')
+  assert.equal(moved.completedAt, moved.finishedAt)
+  assert.ok(Number.isFinite(Date.parse(moved.startedAt)), 'the start stays on the record, the finish stops the clock')
 })
