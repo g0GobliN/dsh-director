@@ -99,11 +99,17 @@ test('a card created in In Progress starts its clock', async () => {
 test('a heartbeat moves lastHeartbeatAt and refuses an unknown card', async () => {
   const { run } = boardHarness()
   const board = (await run('kanban_get')).board
-  const created = await run('kanban_add_card', { title: 'Wire the heartbeat', columnId: listOf(board, 'Todo').id })
+  const created = await run('kanban_add_card', { title: 'Wire the heartbeat', columnId: listOf(board, 'In Progress').id })
   const at = '2026-01-02T03:04:05.000Z'
   const beat = await run('kanban_heartbeat', { cardId: created.cardId, at })
   assert.equal(beat.ok, true)
   assert.equal(cardOf(beat.board, created.cardId).lastHeartbeatAt, at)
+
+  // A card with no clock has no heartbeat to move: parked work is not running.
+  const parked = await run('kanban_add_card', { title: 'Not running', columnId: listOf(board, 'Review').id })
+  const refused = await run('kanban_heartbeat', { cardId: parked.cardId })
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /not in "In Progress"/)
 
   const unknown = await run('kanban_heartbeat', { cardId: 'card-missing' })
   assert.equal(unknown.ok, false)

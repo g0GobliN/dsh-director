@@ -277,9 +277,11 @@ export function apply(ctx, config = {}) {
           const [agentId, workerId] = assignee.includes(':') ? assignee.split(':', 2) : [assignee || agent.id, undefined]
           const previous = stampedCards.get(link.cardId)
           const transition = previous?.status !== task.status
-          if (transition || previous?.workerId !== (workerId ?? null)) {
+          // The agent is part of the key, not only the worker: a card handed to
+          // another agent with the same (or no) worker must update its owner.
+          if (transition || previous?.agentId !== agentId || previous?.workerId !== (workerId ?? null)) {
             await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) })
-            stampedCards.set(link.cardId, { status: task.status, workerId: workerId ?? null })
+            stampedCards.set(link.cardId, { status: task.status, agentId, workerId: workerId ?? null })
           }
           // Only a transition moves the clock: a repeated sync of a running card
           // must not keep resetting the start it already has.

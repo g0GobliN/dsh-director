@@ -1014,6 +1014,12 @@ export function apply(ctx) {
             message: 'Card is finished; heartbeat ignored',
           })
         }
+        // Only a card that is actually running has a clock to move: a parked card
+        // would otherwise report a heartbeat with no start behind it.
+        const heartbeatColumn = findColumn(board, card.columnId)
+        if (!heartbeatColumn || heartbeatColumn.title !== ACTIVE_COLUMN_TITLE) {
+          return result({ error: 'Card is not in "' + ACTIVE_COLUMN_TITLE + '"; heartbeat ignored' })
+        }
         const at = a.at === undefined || a.at === null ? new Date().toISOString() : a.at
         if (!isCanonicalIso(at)) return result({ error: 'Card lastHeartbeatAt must be an ISO timestamp' })
         card.lastHeartbeatAt = at
