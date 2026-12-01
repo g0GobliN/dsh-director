@@ -136,6 +136,35 @@ test('moving back to Todo clears the clock', async () => {
   assert.equal(card.completedAt, null)
 })
 
+test('a card parked in Review stops its clock and restarts when work resumes', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Wait for the reviewer', columnId: listOf(board, 'In Progress').id })
+  const parked = cardOf((await run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Review').id })).board, created.cardId)
+  assert.equal(parked.startedAt, null, 'a parked card is not running, so its clock stops')
+  assert.equal(parked.lastHeartbeatAt, null)
+  assert.equal(parked.finishedAt, null, 'parked is not finished')
+
+  const resumed = cardOf((await run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'In Progress').id })).board, created.cardId)
+  assert.ok(Number.isFinite(Date.parse(resumed.startedAt)), 'work that resumes starts a fresh clock')
+})
+
+test('updateCard refuses a start outside In Progress and a finish outside Done', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Do not lie about the clock', columnId: listOf(board, 'In Progress').id })
+  const parked = await run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Review').id })
+  assert.equal(parked.ok, true)
+
+  const startOutside = await run('kanban_update_card', { id: created.cardId, startedAt: iso(Date.now()) })
+  assert.equal(startOutside.ok, false)
+  assert.match(startOutside.message, /startedAt can only be set on a card in "In Progress"/)
+
+  const finishOutside = await run('kanban_update_card', { id: created.cardId, finishedAt: iso(Date.now()) })
+  assert.equal(finishOutside.ok, false)
+  assert.match(finishOutside.message, /finishedAt can only be set on a card in the completed list/)
+})
+
 test('a comment is stored on the card and reported in the summary', async () => {
   const { run } = boardHarness()
   const board = (await run('kanban_get')).board

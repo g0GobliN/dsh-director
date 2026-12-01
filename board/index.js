@@ -876,6 +876,16 @@ export function apply(ctx) {
         if (card) {
           const nextLabel = typeof a.label === 'string' ? clampText(a.label, LABEL_LIMIT, 'Label', board) : undefined
           if (nextLabel && !findLabel(board, nextLabel)) return result({ error: 'Label not found: ' + nextLabel })
+          // Timing fields follow the column, not the caller: a start only belongs
+          // to a working card and a finish only to a completed one, or the elapsed
+          // and stale values the board route reads would describe a false state.
+          if (a.startedAt !== undefined && a.startedAt !== null) {
+            const col = findColumn(board, card.columnId)
+            if (!col || col.title !== ACTIVE_COLUMN_TITLE) return result({ error: 'startedAt can only be set on a card in "' + ACTIVE_COLUMN_TITLE + '"' })
+          }
+          if (a.finishedAt !== undefined && a.finishedAt !== null) {
+            if (card.columnId !== board.completedColumnId) return result({ error: 'finishedAt can only be set on a card in the completed list' })
+          }
           const before = {
             title: card.title,
             note: card.note,
@@ -970,7 +980,10 @@ export function apply(ctx) {
         } else if (entering === OPEN_COLUMN_TITLE) {
           card.startedAt = null
           card.lastHeartbeatAt = null
-        } else if (entering) {
+        } else if (entering && target.id !== board.completedColumnId) {
+          // A card parked in Review or Blocked is not running, so its clock stops
+          // here; it restarts only when work resumes in the active column.
+          card.startedAt = null
           card.lastHeartbeatAt = null
         }
         if (changedColumn) {

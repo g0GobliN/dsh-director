@@ -193,10 +193,10 @@ export function apply(ctx, config = {}) {
   // Terminal task statuses end a card's clock; a card that reached one keeps a
   // finishedAt even when its column is not the board's single completed column.
   const TERMINAL_STATUSES = ['COMPLETED', 'CANCELLED', 'FAILED']
-  // Stamps already sent per card, so a repeated sync costs no extra board call.
-  const stampedWorkers = new Map()
-  const stampedBeat = new Set()
-  const stampedDone = new Set()
+  // The last status and worker stamped on a card. One entry per card instead of
+  // three ever-growing sets: a card that is reopened runs again and must stamp
+  // again, and an entry can be dropped the moment its card is finished.
+  const stampedCards = new Map()
   /**
    * One board tool call through the host's tool service. The kanban bridge and
    * the Director's own board route share it, so a refusal surfaces as an Error
@@ -275,18 +275,28 @@ export function apply(ctx, config = {}) {
         try {
           const assignee = typeof task.assignee === 'string' ? task.assignee : ''
           const [agentId, workerId] = assignee.includes(':') ? assignee.split(':', 2) : [assignee || agent.id, undefined]
-          if (stampedWorkers.get(link.cardId) !== (workerId ?? null)) {
+          const previous = stampedCards.get(link.cardId)
+          const transition = previous?.status !== task.status
+          if (transition || previous?.workerId !== (workerId ?? null)) {
             await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) })
-            stampedWorkers.set(link.cardId, workerId ?? null)
+            stampedCards.set(link.cardId, { status: task.status, workerId: workerId ?? null })
           }
-          if (task.status === 'RUNNING' && !stampedBeat.has(link.cardId)) {
-            await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
-            stampedBeat.add(link.cardId)
+          // Only a transition moves the clock: a repeated sync of a running card
+          // must not keep resetting the start it already has.
+          if (transition) {
+            if (task.status === 'RUNNING') {
+              await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
+            } else if (TERMINAL_STATUSES.includes(task.status)) {
+              // The board's finished guard reads the completed column, so the card
+              // has to land there: a bare finishedAt leaves it in progress and the
+              // stale rule keeps firing on a card the Director already calls done.
+              const columns = await kanban.ensureColumns()
+              const done = columns.get('done')
+              if (done) await kanbanCall('kanban_move_card', { id: link.cardId, columnId: done })
+              await kanbanCall('kanban_update_card', { id: link.cardId, finishedAt: new Date().toISOString() })
+            }
           }
-          if (TERMINAL_STATUSES.includes(task.status) && !stampedDone.has(link.cardId)) {
-            await kanbanCall('kanban_update_card', { id: link.cardId, finishedAt: new Date().toISOString() })
-            stampedDone.add(link.cardId)
-          }
+          if (TERMINAL_STATUSES.includes(task.status)) stampedCards.delete(link.cardId)
         } catch (error) {
           company.logEvent('kanban/stamp-failed', { taskId: task.id, cardId: link.cardId, error: String(error?.message ?? error) }, 'director')
         }
@@ -1596,8 +1606,9 @@ export function apply(ctx, config = {}) {
    * order, each card carrying its worker, its clock and its staleness. A
    * missing column is created once, so the panel never shows a partial board.
    */
-  async function directorBoard(agent) {
-    kanbanAgent = agent
+  async function directorBoard() {
+    // The route reads with the agent a Director turn already proved live; it must
+    // never overwrite that context, or any GET could steer the next sync.
     await kanban.ensureColumns()
     const value = await kanban.board(true)
     const columns = boardColumnsOf(value)
@@ -1646,9 +1657,8 @@ export function apply(ctx, config = {}) {
         })
       }
       if (req.method === 'GET' && path === 'board') {
-        const agent = kanbanAgent
-        if (!agent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
-        return json(res, 200, await directorBoard(agent))
+        if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        return json(res, 200, await directorBoard())
       }
       if (req.method === 'POST' && path === 'config') {
         const body = await readBody(req)
