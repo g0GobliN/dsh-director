@@ -1050,7 +1050,11 @@ export function apply(ctx, config = {}) {
     })
     // The product is Sutra Orchestra; `director_*` stays as a deprecated alias for
     // one release so an operator's habits and a running session keep working.
-    const primary = definition.name.replace(/^director_/, 'orchestra_')
+    const LEGACY_PREFIX = 'director_'
+    const PRIMARY_PREFIX = 'orchestra_'
+    const primary = definition.name.startsWith(LEGACY_PREFIX)
+      ? PRIMARY_PREFIX + definition.name.slice(LEGACY_PREFIX.length)
+      : definition.name
     const disposals = [register(primary, primary === definition.name ? definition.description : definition.description.replace(/^Director\b/, 'Sutra Orchestra'))]
     if (primary !== definition.name) {
       disposals.push(register(definition.name, `Deprecated alias of ${primary}. ${definition.description}`))
@@ -1474,9 +1478,19 @@ export function apply(ctx, config = {}) {
 
   // ------------------------------------------------------------- control center
 
+  const legacyPrefixSeen = new Set()
+
   const route = async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://localhost')
+      if (url.pathname.startsWith('/director/api')) {
+        // The old prefix stays for one release, but its use has to be observable
+        // before it can be removed: one event per path per process.
+        if (!legacyPrefixSeen.has(url.pathname)) {
+          legacyPrefixSeen.add(url.pathname)
+          company.logEvent('api/deprecated-prefix', { path: url.pathname }, 'controller')
+        }
+      }
       const path = url.pathname.replace(/^\/(?:director|sutra-orchestra)\/api\/?/, '')
       if (req.method === 'GET' && (path === 'state' || path === '')) {
         return json(res, 200, {

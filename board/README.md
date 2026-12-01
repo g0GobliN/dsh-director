@@ -30,6 +30,10 @@ Requires **DSH 0.2.2-rc.3**, with desktop and Web support. For Workflow, configu
 
 **Desktop** — Open **Plugins**, add `sutra-orchestra-board` from this repository (`link:` install), and enable it.
 
+If an earlier installation linked the board as `dsh-director-board`, re-link it under
+the new name; the composition keeps the old ids for one release so neither entry breaks
+in the meantime.
+
 **Web** — Install the plugin, then restart your Web instance to load it:
 
 ```sh

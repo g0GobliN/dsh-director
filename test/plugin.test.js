@@ -219,6 +219,19 @@ test('the plugin registers its tools, prompt section, events and HTTP route', ()
   assert.equal(prefixes.includes('/director/api'), true, 'the old prefix keeps working for one release')
 })
 
+test('every renamed tool keeps its old name as a documented alias', () => {
+  const { state } = harness()
+  const names = state.tools.map(item => item.name)
+  const renamed = names.filter(name => name.startsWith('orchestra_'))
+  assert.ok(renamed.length >= 9, 'the company tools carry the new prefix')
+  for (const name of renamed) {
+    const legacy = name.replace(/^orchestra_/, 'director_')
+    assert.ok(names.includes(legacy), `${legacy} stays registered as an alias of ${name}`)
+    const alias = state.tools.find(item => item.name === legacy)
+    assert.match(alias.description, /^Deprecated alias of orchestra_/, 'the alias says what it is')
+  }
+})
+
 test('every tool schema is object-rooted and renders text', () => {
   const { state } = harness()
   for (const definition of state.tools) {
