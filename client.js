@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
       RUNNING: C.accent, REVIEW_REQUIRED: C.warn, QUEUED: C.muted, PENDING: C.muted, ASSIGNED: C.accent,
     }
 
-    const BOARD_ENDPOINT = '/director/api/board'
+    const BOARD_ENDPOINT = '/sutra-orchestra/api/board'
     const BOARD_POLL_MS = 15000
 
     // ---- board timing helpers (pure; test/client.test.js evaluates this block) ----

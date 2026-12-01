@@ -118,7 +118,7 @@ function loadTimingHelpers() {
 
 test('Live work reads the board endpoint on mount and every fifteen seconds', () => {
   const source = clientSource()
-  assert.match(source, /const BOARD_ENDPOINT = '\/director\/api\/board'/)
+  assert.match(source, /const BOARD_ENDPOINT = '\/sutra-orchestra\/api\/board'/)
   assert.match(source, /const BOARD_POLL_MS = 15000/)
   assert.match(source, /useEffect\(\(\) => \{ void load\(\) \}, \[load\]\)/)
   assert.match(source, /setInterval\(\(\) => \{ void load\(\) \}, BOARD_POLL_MS\)/)
