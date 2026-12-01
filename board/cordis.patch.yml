@@ -7,9 +7,3 @@
       name: "sutra-orchestra-board"
     - id: sutra-orchestra-board-workflow
       name: "sutra-orchestra-board/workflow"
-    # The previous names stay for one release: an installed profile composition
-    # still lists them, so removing both at once would drop the board.
-    - id: dsh-director-board
-      name: "sutra-orchestra-board"
-    - id: dsh-director-board-workflow
-      name: "sutra-orchestra-board/workflow"
