@@ -1,6 +1,6 @@
 ---
-name: director
-description: Use when running the Director company flow — a card, its plan, its stages and gates, the evidence a gate must leave, and the conversation on the pull request. Triggered by requests like "give the bots this task", "run the company" or "advance this card", and by any job that should be planned, delegated and verified by the company instead of done in this session.
+name: sutra-orchestra
+description: Use when running the Sutra Orchestra company flow — a card, its plan, its stages and gates, the evidence a gate must leave, and the conversation on the pull request. Triggered by requests like "give the bots this task", "run the company" or "advance this card", and by any job that should be planned, delegated and verified by the company instead of done in this session.
 ---
 
 # The Director
