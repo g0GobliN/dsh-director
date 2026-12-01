@@ -79,6 +79,64 @@ function agentName(value) {
   return WORKER_NAME.test(candidate) ? candidate : 'worker'
 }
 
+// A child name is unique for the life of the parent session: the host refuses a
+// second child under a name it already handed out. The name therefore carries
+// the work, not only the role, so one roster agent can run a second card
+// without being cloned into a new agent first.
+// A short, stable digest of the whole task id: two tasks that differ only in
+// their prefix must still get different child names.
+function workTag(taskId) {
+  const text = String(taskId ?? '')
+  let hash = 0x811c9dc5
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash.toString(36).padStart(6, '0').slice(-6)
+}
+
+// A child name is unique for the life of the parent session: the host refuses a
+// second child under a name it already handed out. The name therefore carries
+// the work, not only the role, so one roster agent can run a second card
+// without being cloned into a new agent first.
+function workerName(agentId, taskId, attempt) {
+  const base = agentName(agentId)
+  const tag = workTag(taskId)
+  const round = Number.isInteger(attempt) && attempt > 0 ? `-${attempt}` : ''
+  const suffix = `${tag}${round}`
+  const room = Math.max(1, 32 - suffix.length - 1)
+  const stem = base.slice(0, room).replace(/-+$/, '') || 'worker'
+  const candidate = `${stem}-${suffix}`.replace(/-+$/, '').slice(0, 32).replace(/-+$/, '')
+  return WORKER_NAME.test(candidate) ? candidate : `worker-${suffix}`
+}
+
+// The host is the only authority on which names are taken — a name can also be
+// held by a child this plugin did not create. Exactly one retry with a fresh
+// suffix keeps a card from failing over a name it cannot control; a second
+// refusal is a real failure and is thrown, never turned into a missing child.
+function retryName(name) {
+  const suffix = randomUUID().slice(0, 4)
+  const candidate = `${String(name ?? '').slice(0, 27).replace(/-+$/, '')}-${suffix}`
+  return WORKER_NAME.test(candidate) ? candidate : `worker-${suffix}`
+}
+
+async function startWorkerChild(subagents, spec) {
+  let name = spec.name
+  // Attempt the planned name, then two more with a fresh suffix: the host can
+  // already hold any name this plugin invents. A refusal for another reason, or
+  // a fourth refusal, is a real failure and is thrown.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await subagents.startActivation({ ...spec, name })
+    } catch (error) {
+      if (!/already used/i.test(String(error?.message ?? error ?? ''))) throw error
+      if (attempt === 2) throw error
+      name = retryName(name)
+    }
+  }
+  throw new Error(`could not start a child for "${spec.name}"`)
+}
+
 function json(res, status, value) {
   const body = JSON.stringify(value)
   res.statusCode = status
@@ -496,10 +554,10 @@ export function apply(ctx, config = {}) {
     }
     company.updateTask(task.id, { status: 'RUNNING', assignee: agent.id, attempts: (task.attempts ?? 0) + 1 }, 'ceo')
     try {
-      const started = await subagents.startActivation({
+      const started = await startWorkerChild(subagents, {
         provider: company.config.subagentProvider || 'spawn',
         label: task.subject.slice(0, 120),
-        name: agentName(agent.id),
+        name: workerName(agent.id, task.id, (task.attempts ?? 0) + 1),
         prompt: [{ type: 'text', text: workerPrompt(company, agent, task) }],
         parent: parentAgent,
         ...hostSignal(signal, reason => company.logEvent('worker/signal-ignored', { reason, taskId: task.id }, 'controller')),

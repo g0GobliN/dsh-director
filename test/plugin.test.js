@@ -114,6 +114,17 @@ function harness(options = {}) {
       rootOf: agent => agent.root ?? agent,
       async startActivation(spec) {
         state.activations ??= []
+        // The host hands out a child name once per session: a second child under
+        // the same name is refused, which is what a reused roster agent hits.
+        state.childNames ??= new Set()
+        if (state.childNames.has(spec.name)) {
+          throw new Error(`agent name "${spec.name}" is already used by another subagent you created; choose another name`)
+        }
+        state.childNames.add(spec.name)
+        if (state.refuseFirstStart) {
+          state.refuseFirstStart = false
+          throw new Error(`agent name "${spec.name}" is already used by another subagent you created; choose another name`)
+        }
         state.activations.push({ name: spec.name, agentOptions: spec.agentOptions })
         state.children += 1
         const childId = `child-${state.children}`
@@ -303,6 +314,39 @@ test('a worker inherits the session route unless the owner names a model', async
   const chosen = state.activations.at(-1).agentOptions
   assert.equal(chosen.provider, 'deepseek')
   assert.equal(chosen.model, 'deepseek-v4.1-flash')
+})
+
+test('one roster agent runs a second card without being cloned', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const root = sessionAgent('session-reuse')
+  const signal = new AbortController().signal
+  const end = childId => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Report: first card done.' }] })
+
+  const first = await spawn.execute({ agent: 'coder', task: 'First card.', subject: 'First card' }, { agent: root, signal })
+  assert.equal(first.queued, false, 'the first card starts')
+  end(first.childId)
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  const second = await spawn.execute({ agent: 'coder', task: 'Second card.', subject: 'Second card' }, { agent: root, signal })
+  assert.equal(second.queued, false, 'the same agent takes a second card once its first child ended')
+  const names = state.activations.map(item => item.name)
+  assert.equal(new Set(names).size, names.length, 'every child gets its own name')
+  assert.match(names[0], /^coder-[a-z0-9]+-1$/)
+})
+
+test('a name the host already holds is retried once with a fresh suffix', async () => {
+  const { state } = harness()
+  const spawn = toolOf(state, 'director_spawn')
+  const root = sessionAgent('session-name-clash')
+  state.refuseFirstStart = true
+  const started = await spawn.execute({ agent: 'coder', task: 'Survive a foreign name.' }, { agent: root, signal: new AbortController().signal })
+  assert.equal(started.queued, false, 'a foreign name must not fail the card')
+  assert.equal(state.refuseFirstStart, false, 'the host refused exactly once')
+  assert.equal(state.childNames.has(started.name), true, 'the retried name is one the host now holds')
+  assert.equal(state.childNames.has(state.activations[0].name), true, 'the refused name stays held, as the host keeps it')
+  assert.ok(started.name.length <= 32 && /^[a-z][a-z0-9-]*$/.test(started.name), `valid name, got ${started.name}`)
+  assert.match(started.name, /-[a-z0-9]{4}$/, 'the retry carries a fresh suffix')
 })
 
 test('a spawned task records its goal line under the worker workspace, not the repository', async () => {
