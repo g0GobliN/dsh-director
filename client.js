@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useCallback, useEffect, useMemo, useState } = React
+    const { useCallback, useEffect, useMemo, useRef, useState } = React
 
     const API = '/sutra-orchestra/api'
     const C = {
@@ -113,7 +113,7 @@ window.__ModuleLoader__.load({
     }
     // ---- end board timing helpers ----
 
-    let boardRequestSeq = 0
+    // The newest-answer guard lives per mounted panel (see LiveWork).
 
     function Stat({ title, value, hint, tone }) {
       return h('div', { style: { ...card, minWidth: 132, flex: '1 1 132px' } },
@@ -168,14 +168,19 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(false)
       const [now, setNow] = useState(() => Date.now())
 
+      const seqRef = useRef(0)
+      const aliveRef = useRef(true)
+      useEffect(() => () => { aliveRef.current = false }, [])
+
       const load = useCallback(async (manual = false) => {
-        // One sequence for every answer, polled or manual: a slow poll that lands
-        // after a newer answer must not overwrite the newer board.
-        const seq = ++boardRequestSeq
-        if (manual) setBusy(true)
+        // One sequence for this instance only: a slow poll that lands after a
+        // newer answer must not overwrite the newer board, and a request from an
+        // unmounted panel must not touch the panel that replaced it.
+        const seq = ++seqRef.current
+        if (manual && aliveRef.current) setBusy(true)
         try {
           const value = await api(BOARD_ENDPOINT)
-          if (seq !== boardRequestSeq) return
+          if (!aliveRef.current || seq !== seqRef.current) return
           const columns = Array.isArray(value.columns) ? value.columns : []
           setBoard({
             columns: columns.slice().sort((left, right) => (left.order ?? 0) - (right.order ?? 0)),
@@ -183,9 +188,11 @@ window.__ModuleLoader__.load({
           })
           setError(null)
         } catch (problem) {
-          if (seq === boardRequestSeq) setError(String(problem.message ?? problem))
+          if (aliveRef.current && seq === seqRef.current) setError(String(problem.message ?? problem))
         } finally {
-          if (manual && seq === boardRequestSeq) setBusy(false)
+          // A poll can outrank the manual answer, but the button belongs to the
+          // manual click that started it: it must not stay spinning.
+          if (manual && aliveRef.current) setBusy(false)
         }
       }, [])
 
