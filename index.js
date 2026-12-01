@@ -1682,7 +1682,13 @@ export function apply(ctx, config = {}) {
       }
       if (req.method === 'GET' && path === 'board') {
         if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
-        return json(res, 200, await directorBoard())
+        try {
+          return json(res, 200, await directorBoard())
+        } catch (error) {
+          // The panel polls this every fifteen seconds: one malformed card must
+          // answer an error the panel can render, not a 500 it cannot read.
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
       }
       if (req.method === 'POST' && path === 'config') {
         const body = await readBody(req)

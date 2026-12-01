@@ -979,7 +979,7 @@ export function apply(ctx) {
         board.cards = board.cards.filter((c) => c.id !== card.id)
         const at = new Date().toISOString()
         const entering = changedColumn ? target.title : null
-        if (changedColumn) card.completedAt = terminal ? at : null
+        if (changedColumn) card.completedAt = target.id === board.completedColumnId ? at : null
         card.columnId = target.id
         if (entering === ACTIVE_COLUMN_TITLE) {
           if (!card.startedAt) card.startedAt = at
@@ -994,7 +994,10 @@ export function apply(ctx) {
           card.lastHeartbeatAt = null
         }
         if (changedColumn) {
-          card.finishedAt = terminal ? card.completedAt : null
+          // `completedAt` is the completion column's own field and validation
+          // keeps it there; `finishedAt` is what stops the clock for any column
+          // that ends a card.
+          card.finishedAt = terminal ? card.completedAt ?? at : null
         }
         const inCol = board.cards.filter((c) => c.columnId === target.id)
         const toIndex = typeof a.toIndex === 'number' && Number.isFinite(a.toIndex)

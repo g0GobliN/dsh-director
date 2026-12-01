@@ -456,6 +456,12 @@ test('a card moved to Cancelled or Failed stops its clock', async () => {
   const created = await run('kanban_add_card', { title: 'Dropped', columnId: listOf(withCancelled, 'In Progress').id })
   const moved = cardOf((await run('kanban_move_card', { id: created.cardId, columnId: cancelledId })).board, created.cardId)
   assert.ok(Number.isFinite(Date.parse(moved.finishedAt)), 'a cancelled card is over, so its clock stops')
-  assert.equal(moved.completedAt, moved.finishedAt)
+  assert.equal(moved.completedAt, null, 'completion stays with the completion column')
   assert.ok(Number.isFinite(Date.parse(moved.startedAt)), 'the start stays on the record, the finish stops the clock')
+
+  // The saved board must still validate: a cancelled card carrying a completion
+  // time used to make the next load reject the whole file.
+  const reloaded = await run('kanban_get')
+  assert.equal(reloaded.ok, true)
+  assert.ok(Number.isFinite(Date.parse(cardOf(reloaded.board, created.cardId).finishedAt)), 'the finish survives a reload')
 })
