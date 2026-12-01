@@ -490,10 +490,14 @@ export function apply(ctx, config = {}) {
       }
     }
     if (!value || typeof value !== 'object') return { ok: false, reason: 'the host reported no run result' }
-    if (!Number.isInteger(value.exitCode)) return { ok: false, reason: 'the host reported no exit code' }
+    // The host may spell the code either way and may hand back the streams as
+    // objects or as plain strings: read what it sent instead of insisting on
+    // one shape, or a working host would look like silence.
+    const exitCode = Number.isInteger(value.exitCode) ? value.exitCode : value.exit_code
+    if (!Number.isInteger(exitCode)) return { ok: false, reason: 'the host reported no exit code' }
     return {
       ok: true,
-      exitCode: value.exitCode,
+      exitCode,
       cwd: typeof value.cwd === 'string' ? value.cwd : cwd ?? null,
       stdout: typeof value.stdout?.text === 'string' ? value.stdout.text : '',
       stderr: typeof value.stderr?.text === 'string' ? value.stderr.text : '',
@@ -1132,6 +1136,10 @@ export function apply(ctx, config = {}) {
       if (!exec.agent) throw new Error('director_spawn requires a live agent context')
       // A card is not started on a plan the validator refused: the caller gets
       // the errors back and nothing runs (issue #34 review).
+      const measure = args.measure ?? 'measured'
+      if (args.flow === true && !['measured', 'claimed'].includes(measure)) {
+        return { started: false, reason: 'measure-rejected', errors: [`measure must be "measured" or "claimed", not ${JSON.stringify(args.measure)}`] }
+      }
       if (args.flow === true && args.plan !== undefined) {
         const checked = validatePlan(args.plan)
         if (!checked.ok) return { started: false, reason: 'plan-rejected', errors: checked.errors }

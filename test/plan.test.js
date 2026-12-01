@@ -202,3 +202,9 @@ test('a verify command may not span lines or redirect output', () => {
     assert.equal(result.ok, false, JSON.stringify(command))
   }
 })
+
+test('a backslash-escaped separator is refused too', () => {
+  const result = validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify: ['npm test\\; rm -rf .'] }] })
+  assert.equal(result.ok, false)
+  assert.match(result.errors.join('\n'), /would chain a second command/)
+})
