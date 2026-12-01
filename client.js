@@ -33,7 +33,8 @@ window.__ModuleLoader__.load({
     const pill = (color) => ({ display: 'inline-block', padding: '1px 7px', borderRadius: 99, fontSize: 11, border: `1px solid ${color}`, color })
 
     async function api(path, body) {
-      const response = await fetch(`${API}/${path}`, body === undefined ? undefined : {
+      const url = path.startsWith('/') ? path : `${API}/${path}`
+      const response = await fetch(url, body === undefined ? undefined : {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
@@ -54,6 +55,65 @@ window.__ModuleLoader__.load({
       COMPLETED: C.ok, FAILED: C.bad, BLOCKED: C.warn, CANCELLED: C.muted,
       RUNNING: C.accent, REVIEW_REQUIRED: C.warn, QUEUED: C.muted, PENDING: C.muted, ASSIGNED: C.accent,
     }
+
+    const BOARD_ENDPOINT = '/director/api/board'
+    const BOARD_POLL_MS = 15000
+
+    // ---- board timing helpers (pure; test/client.test.js evaluates this block) ----
+    const STALE_AFTER_MS = 5 * 60 * 1000
+    // Elapsed time is always measured from the timestamps the board reports, so a
+    // slow poll cannot make the clock drift: mm:ss under an hour, h:mm:ss above.
+    function formatElapsed(ms) {
+      const total = Math.max(0, Math.floor(ms / 1000))
+      const hours = Math.floor(total / 3600)
+      const minutes = Math.floor((total % 3600) / 60)
+      const seconds = total % 60
+      const tail = `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+      return hours > 0 ? `${hours}:${tail}` : tail
+    }
+
+    function timestamp(value) {
+      if (!value) return null
+      const parsed = Date.parse(value)
+      return Number.isFinite(parsed) ? parsed : null
+    }
+
+    function startedAtOf(card) {
+      return timestamp(card?.startedAt)
+    }
+
+    function finishedAtOf(card) {
+      return timestamp(card?.finishedAt)
+    }
+
+    function elapsedOf(card, now) {
+      const started = startedAtOf(card)
+      if (started === null) return null
+      return formatElapsed((finishedAtOf(card) ?? now) - started)
+    }
+
+    function idleMinutesOf(card, now) {
+      const beat = timestamp(card?.lastHeartbeatAt)
+      if (beat === null) return null
+      return Math.max(0, Math.floor((now - beat) / 60000))
+    }
+
+    // A card is stale when the board says so, or when a still-running worker has
+    // not sent a heartbeat for more than five minutes. A finished card is never
+    // stale: its heartbeat stops by design.
+    function isCardStale(card, now) {
+      if (card?.stale === true) return true
+      if (finishedAtOf(card) !== null) return false
+      const beat = timestamp(card?.lastHeartbeatAt)
+      return beat !== null && now - beat > STALE_AFTER_MS
+    }
+
+    function isRunning(card) {
+      return startedAtOf(card) !== null && finishedAtOf(card) === null
+    }
+    // ---- end board timing helpers ----
+
+    let boardRequestSeq = 0
 
     function Stat({ title, value, hint, tone }) {
       return h('div', { style: { ...card, minWidth: 132, flex: '1 1 132px' } },
@@ -97,6 +157,118 @@ window.__ModuleLoader__.load({
               h('span', { style: { color: C.text, minWidth: 150 } }, event.type),
               h('span', { style: { flex: 1 } }, JSON.stringify(event.data))))))
       )
+    }
+
+    // Live work: the timing the board cannot show by itself. It polls the same
+    // board the full surface reads and lists only cards a worker has started, so
+    // elapsed time and stalls stay visible while the left panel is closed.
+    function LiveWork() {
+      const [board, setBoard] = useState(null)
+      const [error, setError] = useState(null)
+      const [busy, setBusy] = useState(false)
+      const [now, setNow] = useState(() => Date.now())
+
+      const load = useCallback(async (manual = false) => {
+        // One sequence for every answer, polled or manual: a slow poll that lands
+        // after a newer answer must not overwrite the newer board.
+        const seq = ++boardRequestSeq
+        if (manual) setBusy(true)
+        try {
+          const value = await api(BOARD_ENDPOINT)
+          if (seq !== boardRequestSeq) return
+          const columns = Array.isArray(value.columns) ? value.columns : []
+          setBoard({
+            columns: columns.slice().sort((left, right) => (left.order ?? 0) - (right.order ?? 0)),
+            fetchedAt: timestamp(value.fetchedAt) ?? Date.now(),
+          })
+          setError(null)
+        } catch (problem) {
+          if (seq === boardRequestSeq) setError(String(problem.message ?? problem))
+        } finally {
+          if (manual && seq === boardRequestSeq) setBusy(false)
+        }
+      }, [])
+
+      useEffect(() => { void load() }, [load])
+      useEffect(() => {
+        const poll = setInterval(() => { void load() }, BOARD_POLL_MS)
+        return () => clearInterval(poll)
+      }, [load])
+      useEffect(() => {
+        const tick = setInterval(() => setNow(Date.now()), 1000)
+        return () => clearInterval(tick)
+      }, [])
+
+      const refresh = h('button', {
+        type: 'button', style: ghost, disabled: busy, onClick: () => { void load(true) },
+        'aria-label': 'Refresh live work',
+      }, busy ? 'Refreshing…' : 'Refresh')
+
+      if (error) {
+        return h(Section, { title: 'Live work', right: refresh },
+          h('div', {
+            role: 'alert',
+            style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', color: C.bad, fontSize: 12 },
+          },
+          h('span', null, `Live work unavailable: ${error}`),
+          h('button', {
+            type: 'button', style: ghost, onClick: () => { void load(true) },
+            'aria-label': 'Retry loading live work',
+          }, 'Retry')))
+      }
+
+      if (board === null) {
+        return h(Section, { title: 'Live work', right: refresh },
+          h('div', { style: { color: C.muted, fontSize: 13 } }, 'Loading live work…'))
+      }
+
+      const rows = []
+      for (const column of board.columns) {
+        for (const entry of (column.cards ?? [])) {
+          if (startedAtOf(entry) !== null) rows.push({ column, card: entry })
+        }
+      }
+      rows.sort((left, right) => {
+        const runDifference = (isRunning(left.card) ? 0 : 1) - (isRunning(right.card) ? 0 : 1)
+        if (runDifference !== 0) return runDifference
+        return (startedAtOf(right.card) ?? 0) - (startedAtOf(left.card) ?? 0)
+      })
+
+      const running = rows.filter(row => isRunning(row.card)).length
+      const stale = rows.filter(row => isCardStale(row.card, now)).length
+
+      return h(Section, { title: 'Live work', right: refresh },
+        h('div', { style: { fontSize: 12, color: C.muted, marginBottom: 8 } },
+          `${running} running · ${stale} stale · board fetched ${new Date(board.fetchedAt).toLocaleTimeString()}`),
+        rows.length === 0
+          ? h('div', { style: { fontSize: 13, color: C.muted } }, 'No worker has started a task yet.')
+          : h('div', { style: { display: 'grid', gap: 4 } }, rows.map(({ column, card: entry }) => {
+            const elapsed = elapsedOf(entry, now)
+            const idle = idleMinutesOf(entry, now)
+            return h('div', {
+              key: `${column.id}:${entry.id}`,
+              style: {
+                display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 132px 96px 84px', gap: 8, alignItems: 'center',
+                padding: '6px 8px', border: `1px solid ${C.border}`, borderRadius: 6, fontSize: 13,
+              },
+            },
+            h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', minWidth: 0 } },
+              h('span', {
+                style: { flex: 1, minWidth: 0, color: C.text, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, entry.title || entry.id),
+              isCardStale(entry, now)
+                ? h('span', { style: pill(C.bad) }, idle === null ? 'stale' : `stale · ${idle}m idle`)
+                : null),
+            h('span', {
+              style: { color: C.muted, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, entry.agentId ?? 'unassigned'),
+            h('span', {
+              style: { color: C.muted, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            }, column.title ?? column.id),
+            h('span', {
+              style: { color: isRunning(entry) ? C.accent : C.muted, fontVariantNumeric: 'tabular-nums', fontSize: 12, textAlign: 'right' },
+            }, elapsed))
+          })))
     }
 
     function Workforce({ state, reload }) {
@@ -416,7 +588,7 @@ window.__ModuleLoader__.load({
       if (state === null) return h('div', { style: { ...card, color: C.muted, fontSize: 13 } }, 'Loading the company…')
 
       const tabs = [
-        ['overview', 'Overview'], ['workforce', 'Workforce'], ['tasks', 'Task board'], ['kanban', 'Kanban'], ['improve', 'Improve'], ['memory', 'Memory'], ['settings', 'Settings'],
+        ['overview', 'Overview'], ['live', 'Live work'], ['workforce', 'Workforce'], ['tasks', 'Task board'], ['kanban', 'Kanban'], ['improve', 'Improve'], ['memory', 'Memory'], ['settings', 'Settings'],
       ]
 
       return h('div', { style: { color: C.text, fontSize: 13, maxWidth: 1080 } },
@@ -429,6 +601,7 @@ window.__ModuleLoader__.load({
             style: { ...ghost, border: tab === key ? `1px solid ${C.accent}` : '1px solid transparent', color: tab === key ? C.accent : C.muted },
           }, title))),
         tab === 'overview' ? h(Overview, { state, onRefresh: reload }) : null,
+        tab === 'live' ? h(LiveWork, null) : null,
         tab === 'workforce' ? h(Workforce, { state, reload }) : null,
         tab === 'tasks' ? h(Tasks, { state }) : null,
         tab === 'kanban' ? h(Kanban, { state, reload }) : null,
