@@ -385,10 +385,17 @@ test('a stored list is normalised, and a rendered line is refused', async () => 
   // A caller that writes a rendered line back is refused, not stored as an
   // opaque entry: only records reach the card. The refusal happens before
   // anything is stored, so the card keeps exactly the state it had.
-  const before = taskFile(home, started.taskId)
-  assert.throws(() => company.updateTask(started.taskId, { status: 'COMPLETED', transitions: ['2026-01-01T00:00:00.000Z coder: implement -> verify advanced'] }, 'test'), /must be a record object/)
-  assert.notEqual(taskFile(home, started.taskId).status, 'COMPLETED')
-  assert.equal(taskFile(home, started.taskId).transitions.length, before.transitions.length)
+  // Let the spawn's own first record land, so this test measures the refusal
+  // rather than a race with the flow that just started the card.
+  await new Promise(resolve => setTimeout(resolve, 50))
+  // The write still lands: only the transition list is refused, and the refusal
+  // leaves an event behind instead of freezing the card in its previous state.
+  company.updateTask(started.taskId, { status: 'COMPLETED', transitions: ['2026-01-01T00:00:00.000Z coder: implement -> verify advanced'] }, 'test')
+  assert.equal(taskFile(home, started.taskId).status, 'COMPLETED')
+  const stored = company.getTask(started.taskId).transitions
+  assert.equal(stored.filter(item => typeof item !== 'object' || item === null).length, 0)
+  const refusal = company.events.filter(item => item.type === 'transition/refused').pop()
+  assert.match(refusal.data.reason, /must be a record object/)
   company.updateTask(started.taskId, { transitions: [{ from: 'implement', to: 'verify', actor: 'coder', decision: 'advanced' }] }, 'test')
   const saved = taskFile(home, started.taskId)
   assert.equal(saved.transitions.length, 1)
