@@ -10,6 +10,8 @@ half-applied.
 | --- | --- | --- |
 | README, CHANGELOG, docs prose | "Director" | "Sutra Orchestra" |
 | Skill id and directory | `skills/director/`, `name: director` | `skills/sutra-orchestra/`, `name: sutra-orchestra` |
+| Bundled board package | `dsh-director-board` | `sutra-orchestra-board` |
+| Board composition ids | `dsh-director-board*` | `sutra-orchestra-board*` |
 | Pointer injected into a CEO turn | `Director skill: skills/director/SKILL.md …` | `Sutra Orchestra skill: skills/sutra-orchestra/SKILL.md …` |
 
 Renaming the skill directory is what makes `sutra-orchestra` appear in the skill
@@ -20,11 +22,9 @@ until it reloads.
 
 | Surface | Value | Why it waits |
 | --- | --- | --- |
-| DSH package id | `dsh-director` | The profile links it by name (`~/.dsh/profiles/desktop/package.json`, `"dsh-director": "link:…"`). Renaming it silently breaks an installed profile until the link is rewritten in the same breath. |
-| Tool ids | `director_spawn`, `director_task`, `director_kanban`, … | Every prompt, skill, operator habit and the host's own permission surface names them. A rename needs one release that accepts both. |
-| Bundled board package | `dsh-director-board` | An installed profile links the board by name in `node_modules`; renaming it in the same breath as the branding would make the board vanish from a running installation. |
-| Board composition ids | `dsh-director-board*` | Same reason: the profile composition names them. |
-| State directory | `~/.dsh/director` | Live state: tasks, workers, events, memory, merge allowances. Moving it needs a migration that copies once and keeps a fallback path. |
+| DSH package id | `dsh-director` (renamed to `sutra-orchestra`) | The profile links it by name (`~/.dsh/profiles/desktop/package.json`, `"dsh-director": "link:…"`). Renaming it silently breaks an installed profile until the link is rewritten in the same breath. |
+| Tool ids | `orchestra_*` primary, `director_*` deprecated alias | Every prompt, skill, operator habit and the host's own permission surface names them. A rename needs one release that accepts both. |
+| State directory | `~/.dsh/director` (migrates to `~/.dsh/sutra-orchestra`) | Live state: tasks, workers, events, memory, merge allowances. Moving it needs a migration that copies once and keeps a fallback path. |
 | Agent names in a live team | `coder-ab`, `coder-board`, … | A name is bound to the session that created it; renaming mid-run loses the binding. |
 
 ## Order for the rename release

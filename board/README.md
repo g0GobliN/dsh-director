@@ -2,7 +2,7 @@
 <p align="center"><strong>A board for people. Workflows for AI.</strong><br>Plan, run and review work inside DeepSeek Harness.</p>
 
 <p align="center">
-  <a href="https://www.npmjs.com/package/dsh-director-board"><img src="https://img.shields.io/npm/v/dsh-director-board?style=flat-square&color=7651c9" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/sutra-orchestra-board"><img src="https://img.shields.io/npm/v/sutra-orchestra-board?style=flat-square&color=7651c9" alt="npm version"></a>
   <a href="https://github.com/alpacachen/dsh-kanban/actions/workflows/ci.yml"><img src="https://github.com/alpacachen/dsh-kanban/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7651c9?style=flat-square" alt="MIT license"></a>
   <a href="https://awesome-dsh-plugin.com"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome DSH Plugin"></a>
@@ -28,12 +28,12 @@ Both live under **Kanban · Workflow** in the sidebar. Switch modes beside the w
 
 Requires **DSH 0.2.2-rc.3**, with desktop and Web support. For Workflow, configure an execution model in DSH first.
 
-**Desktop** — Open **Plugins**, add `dsh-director-board` from this repository (`link:` install), and enable it.
+**Desktop** — Open **Plugins**, add `sutra-orchestra-board` from this repository (`link:` install), and enable it.
 
 **Web** — Install the plugin, then restart your Web instance to load it:
 
 ```sh
-dsh plugin --profile web add dsh-director-board
+dsh plugin --profile web add sutra-orchestra-board
 ```
 
 Open **Kanban · Workflow** in the sidebar and choose a workspace. Stay in **Kanban** to create your first card, or switch to **Workflow**, choose **Create workflow in chat**, and describe a process.

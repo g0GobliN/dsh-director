@@ -203,7 +203,10 @@ function toolOf(state, name) {
 test('the plugin registers its tools, prompt section, events and HTTP route', () => {
   const { state } = harness()
   const names = state.tools.map(item => item.name)
-  for (const expected of ['director_status', 'director_spawn', 'director_pump', 'director_task', 'director_agents', 'director_config', 'director_memory']) {
+  for (const expected of [
+    'orchestra_status', 'orchestra_spawn', 'orchestra_pump', 'orchestra_task',
+    'orchestra_agents', 'orchestra_config', 'orchestra_memory',
+  ]) {
     assert.ok(names.includes(expected), `${expected} is registered`)
   }
   assert.equal(state.sections[0].name, 'dsh-director:ceo')
@@ -211,7 +214,9 @@ test('the plugin registers its tools, prompt section, events and HTTP route', ()
   assert.ok(state.handlers.has('agent/created'))
   assert.ok(state.handlers.has('subagent/end'))
   assert.equal(state.routes[0].kind, 'prefix')
-  assert.equal(state.routes[0].path, '/director/api')
+  const prefixes = state.routes.map(entry => entry.path)
+  assert.equal(prefixes.includes('/sutra-orchestra/api'), true, 'the new prefix is registered')
+  assert.equal(prefixes.includes('/director/api'), true, 'the old prefix keeps working for one release')
 })
 
 test('every tool schema is object-rooted and renders text', () => {
