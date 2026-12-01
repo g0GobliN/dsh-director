@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  hostSignal,
   agentForStage,
   findingsOf,
   flowOf,
@@ -240,4 +241,20 @@ test('a FAIL that lists its findings after the verdict is still understood', () 
   const verdict = parseVerdict(report)
   assert.equal(verdict.verdict, 'fail')
   assert.deepEqual(verdict.findings, ['c.mjs:7 drops the retry'])
+})
+
+test('a spawn is handed a real AbortSignal or nothing at all', () => {
+  const warnings = []
+  const controller = new AbortController()
+
+  assert.deepEqual(hostSignal(null, reason => warnings.push(reason)), {})
+  assert.deepEqual(hostSignal(undefined, reason => warnings.push(reason)), {})
+  assert.equal(hostSignal(controller.signal).signal, controller.signal)
+
+  // A lookalike is not a cancellation handle: passing it stops the whole stage,
+  // so it is dropped with a warning instead of silently uncancelling the work.
+  const lookalike = { aborted: false, addEventListener() {} }
+  assert.deepEqual(hostSignal(lookalike, reason => warnings.push(reason)), {})
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /dropped/)
 })
