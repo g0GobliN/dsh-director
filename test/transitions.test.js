@@ -340,7 +340,7 @@ test('the merge request and the completion are recorded as their own decisions',
   assert.match(done.transitionsText.at(-1), /merge -> - completed \(merged cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\)$/)
 })
 
-test('director_task get returns the last ten records, raw and rendered', async () => {
+test('director_task get returns every record, and renders the last ten', async () => {
   const { state, home, company } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent: sessionAgent('session-transition-ten'), signal: new AbortController().signal })
@@ -357,12 +357,15 @@ test('director_task get returns the last ten records, raw and rendered', async (
   company.updateTask(started.taskId, { transitions: list }, 'test')
 
   const task = await now()
-  assert.equal(task.transitions.length, 10)
-  // The stored records round-trip; the lines are the same records rendered.
-  assert.deepEqual(task.transitions, list.slice(-10))
+  // Every stored record survives the reply, so a caller that writes the value
+  // back cannot truncate the history; only the rendered lines are the tail.
+  assert.deepEqual(task.transitions, list)
   assert.equal(task.transitionsText.length, 10)
   assert.equal(task.transitionsText[0], describe(list.at(-10)))
   assert.equal(task.transitionsText.at(-1), describe(list.at(-1)))
+
+  company.updateTask(started.taskId, { transitions: task.transitions }, 'test')
+  assert.equal(taskFile(home, started.taskId).transitions.length, list.length)
 })
 
 test('a stored list is normalised, and a rendered line is refused', async () => {

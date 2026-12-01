@@ -932,20 +932,30 @@ export function apply(ctx, config = {}) {
     // only that worker's report. Bind it from the worker that actually started,
     // and drop a claim that never got one, so a queued or failed start cannot
     // leave a stale claim behind.
-    const rebind = spawned => {
+    const rebind = (spawned, receipt) => {
       const current = company.getTask(task.id)
-      company.updateTask(task.id, { flow: { ...flowOf(current), spawned } }, 'controller')
+      company.updateTask(task.id, {
+        flow: { ...flowOf(current), spawned },
+        ...(receipt ? { transitions: receipt } : {}),
+      }, 'controller')
     }
-    let moved = false
     try {
       const started = await startWorker(parent, next, agent, undefined, {})
-      // The stage is reached once a worker - or a queue slot - exists for it.
-      moved = true
+      // The stage is reached once a worker - or a queue slot - exists for it,
+      // and the receipt travels in the write that records that move, so the
+      // decision and the state it describes are one snapshot. The merge stage
+      // is a request to merge, not an advance to more work.
+      const receipt = () => transitionEntry({
+        decision: step.action === 'merge' ? 'merge' : 'advanced',
+        to: step.stage,
+        verdict: verdict.verdict,
+        reason: step.reason ?? null,
+      })
       if (started.queued) {
         // No worker exists yet; the start that finally runs this card rebinds it.
-        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason }, 'controller')
+        company.updateTask(task.id, { status: 'QUEUED', blocker: started.reason, transitions: receipt }, 'controller')
       } else if (started.worker?.id) {
-        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId })
+        rebind({ stage: step.stage, round: step.round, workerId: started.worker.id, childId: started.childId }, receipt)
       }
     } catch (error) {
       // The next stage could not be started, so no advance happened: the card
@@ -957,19 +967,6 @@ export function apply(ctx, config = {}) {
         transitions: () => transitionEntry({ actor: 'controller', decision: 'blocked', verdict: verdict.verdict, reason: blocker }),
       }, 'controller')
       rebind(null)
-    }
-    // The advance receipt is written once the stage is actually reached, so a
-    // start that failed leaves the refusal as the only record. The merge stage
-    // is a request to merge, not an advance to more work.
-    if (moved) {
-      company.updateTask(task.id, {
-        transitions: () => transitionEntry({
-          decision: step.action === 'merge' ? 'merge' : 'advanced',
-          to: step.stage,
-          verdict: verdict.verdict,
-          reason: step.reason ?? null,
-        }),
-      }, 'controller')
     }
     void syncKanban(company.getTask(task.id), parent, 'flow')
   }
@@ -1128,7 +1125,7 @@ export function apply(ctx, config = {}) {
 
   disposers.push(tool({
     name: 'director_task',
-    description: 'Manage the task board: create, update, list or inspect tasks. Use statuses PENDING/QUEUED/ASSIGNED/RUNNING/BLOCKED/REVIEW_REQUIRED/COMPLETED/FAILED/CANCELLED. get also returns the card\'s recent stage decisions under transitions (stored records) and transitionsText (one rendered line each).',
+    description: 'Manage the task board: create, update, list or inspect tasks. Use statuses PENDING/QUEUED/ASSIGNED/RUNNING/BLOCKED/REVIEW_REQUIRED/COMPLETED/FAILED/CANCELLED. get also returns the card\'s every stage decision the executor recorded under transitions (from, to, actor, verdict, decision, reason) and the last ten of them as rendered lines under transitionsText.',
     parameters: {
       type: 'object',
       properties: {
@@ -1159,10 +1156,9 @@ export function apply(ctx, config = {}) {
         const task = company.getTask(args.id)
         if (!task) throw new Error(`unknown task "${args.id}"`)
         // The operator asks "why is this card here": the rendered lines answer
-        // it, while `transitions` keeps the stored records so a reply that is
-        // written back does not turn them into strings.
-        const recent = latest(task.transitions, 10)
-        return { ...task, transitions: recent, transitionsText: recent.map(describe) }
+        // it, while `transitions` keeps every stored record, so a reply that is
+        // written back does not drop the records the rendered tail left out.
+        return { ...task, transitions: task.transitions ?? [], transitionsText: latest(task.transitions, 10).map(describe) }
       }
       if (args.action === 'create') {
         if (!args.subject) throw new Error('create requires a subject')
