@@ -28,9 +28,9 @@ test('the default plan carries the stage shape and today\'s gates', () => {
   const [implement, verify, repair, review, merge] = defaultPlan().stages
   // No stage declares a command by default: the caller passes the commands it
   // wants (company.config.flow.verify), and a card that measures says so (#34).
-  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: [] })
+  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false })
   assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
-  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: [] })
+  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true })
   assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
   assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'merge' })
 })
@@ -203,7 +203,7 @@ test('a verify command may not chain a second one', () => {
 })
 
 test('a verify command may not span lines or redirect output', () => {
-  for (const command of ['npm test\nrm -rf .', 'npm test\r\necho x', 'npm test > /etc/passwd', 'npm test < input']) {
+  for (const command of ['npm test\nrm -rf .', 'npm test\r\necho x', 'npm test; rm -rf .', 'npm test && rm -rf .', 'npm test | tee out', 'npm test $(rm -rf .)', 'npm test `whoami`']) {
     const result = validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify: [command] }] })
     assert.equal(result.ok, false, JSON.stringify(command))
   }

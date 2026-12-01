@@ -745,6 +745,9 @@ export function apply(ctx, config = {}) {
     // The merge stage is excluded on both paths: its gate is the MERGED commit,
     // and completion checks the review evidence separately below.
     const commands = verifyCommands(currentStage)
+    // A stage that declares commands is decided by the executor's own run: the
+    // worker's claimed evidence is recorded beside it and compared when both
+    // exist, but it never substitutes for the measurement (ADR 0001, #34).
     const measuredStage = commands.length > 0 && currentStage?.gate === 'report'
     if (verdict.verdict === 'pass' && evidence.errors.length > 0) {
       settle({
@@ -757,7 +760,11 @@ export function apply(ctx, config = {}) {
     // Measurement is the default for a card: a report stage that declares no
     // command cannot be measured, so it does not advance on its own sentence
     // unless the card asked for claim-only handling explicitly (issue #34).
-    if (verdict.verdict === 'pass' && currentStage?.gate === 'report' && !measuredStage && flow.measure !== 'claimed') {
+    // Only an explicit empty list is a declaration that nothing will be measured.
+    // A stage that names no verify field at all keeps the claim-only contract:
+    // measurement is opt-in, so its absence cannot strand an existing card.
+    const declaresEmpty = Array.isArray(currentStage?.verify) && currentStage.verify.length === 0
+    if (verdict.verdict === 'pass' && currentStage?.gate === 'report' && !measuredStage && declaresEmpty && flow.measure !== 'claimed') {
       settle({
         status: 'REVIEW_REQUIRED',
         blocker: `flow: stage "${flow.stage}" declares no verify command, so nothing can be measured; pass a plan with verify or start the card with measure: "claimed"`,

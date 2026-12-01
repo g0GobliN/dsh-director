@@ -160,7 +160,7 @@ test('the default plan measures only the commands it is given, and reads a decla
   const stage = id => plan.stages.find(item => item.id === id)
   assert.deepEqual(stage('implement').verify, ['npm test'])
   assert.deepEqual(stage('repair').verify, ['npm test'])
-  assert.deepEqual(defaultPlan().stages[0].verify, [])
+  assert.equal('verify' in defaultPlan().stages[0], false)
   assert.equal(validatePlan(plan).ok, true)
 
   const declared = {
