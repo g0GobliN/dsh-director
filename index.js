@@ -289,12 +289,15 @@ export function apply(ctx, config = {}) {
             if (task.status === 'RUNNING') {
               await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
             } else if (TERMINAL_STATUSES.includes(task.status)) {
-              // The completed column carries the finish: moving there stamps
+              // The target column carries the finish: moving there stamps
               // finishedAt, and the board's own guard then agrees with the
-              // Director instead of rejecting a second, redundant update.
+              // Director instead of rejecting a second, redundant update. A
+              // cancelled or failed card is not a completed one: it lands in
+              // its own column, never in Done.
+              const target = task.status === 'COMPLETED' ? 'done' : 'cancelled'
               const columns = await kanban.ensureColumns()
-              const done = columns.get('done')
-              if (done) await kanbanCall('kanban_move_card', { id: link.cardId, columnId: done })
+              const columnId = columns.get(target)
+              if (columnId) await kanbanCall('kanban_move_card', { id: link.cardId, columnId })
             }
           }
           if (TERMINAL_STATUSES.includes(task.status)) stampedCards.delete(link.cardId)
@@ -1471,7 +1474,9 @@ export function apply(ctx, config = {}) {
         if (!task) throw new Error(`unknown task "${args.taskId}"`)
         return { synced: await syncKanban(task, kanbanAgent, 'manual') }
       }
-      const open = company.listTasks().filter(task => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').slice(0, args.limit ?? 20)
+      // A finished card is settled, but a cancelled or failed one still has to
+      // move: leaving it out of the sweep left it sitting in Todo forever.
+      const open = company.listTasks().filter(task => task.status !== 'COMPLETED').slice(0, args.limit ?? 20)
       const results = []
       for (const task of open) results.push({ taskId: task.id, link: await syncKanban(task, kanbanAgent, 'manual') })
       return { synced: results.filter(item => item.link).length, results }
@@ -1616,24 +1621,32 @@ export function apply(ctx, config = {}) {
    * order, each card carrying its worker, its clock and its staleness. A
    * missing column is created once, so the panel never shows a partial board.
    */
+  // The workflow columns in the order the panel draws them. A read must not
+  // create one: a GET that writes turns every refresh into a board mutation,
+  // and the first sync is the step that bootstraps an empty board.
+  const BOARD_COLUMNS = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled']
+
   async function directorBoard() {
     // The route reads with the agent a Director turn already proved live; it must
     // never overwrite that context, or any GET could steer the next sync.
-    await kanban.ensureColumns()
     const value = await kanban.board(true)
     const columns = boardColumnsOf(value)
     const cards = boardCardsOf(value)
     const tasks = new Map(company.listTasks().map(task => [task.id, task]))
     const now = Date.now()
-    const inProgress = columns.find(column => String(column.title).toLowerCase() === 'in progress')
+    const titleOf = column => String(column.title).toLowerCase()
+    const inProgress = columns.find(column => titleOf(column) === 'in progress')
     return {
       ok: true,
-      columns: columns.map((column, order) => ({
-        id: column.id,
-        title: column.title,
-        order,
-        cards: cards.filter(card => card.columnId === column.id).map(card => boardCardView(card, tasks, now, inProgress?.id)),
-      })),
+      columns: BOARD_COLUMNS.map((title, order) => {
+        const column = columns.find(item => titleOf(item) === title.toLowerCase())
+        return {
+          id: column?.id ?? null,
+          title,
+          order,
+          cards: column ? cards.filter(card => card.columnId === column.id).map(card => boardCardView(card, tasks, now, inProgress?.id)) : [],
+        }
+      }),
       fetchedAt: new Date(now).toISOString(),
     }
   }

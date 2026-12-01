@@ -407,3 +407,42 @@ test('the board endpoint refuses to answer before a Director turn opened', async
   assert.equal(answer.body.ok, false)
   assert.match(answer.body.error, /no live agent/)
 })
+
+test('a cancelled task lands in the Cancelled column, never in Done', async () => {
+  const { agent, kanban, state } = directorHarness()
+  // The first turn is what opens the board for the panel; its columns are the
+  // seven the Director creates when the board is empty.
+  await state.tools.get('director_kanban').execute({ action: 'columns' }, { agent })
+  const created = await state.tools.get('director_task').execute({
+    action: 'create',
+    subject: 'Abandoned work',
+    description: 'never finished',
+  }, { agent })
+  const id = created.task?.id ?? created.id
+  assert.ok(id, 'the task must have an id')
+  await state.tools.get('director_task').execute({ action: 'update', id, status: 'CANCELLED', report: 'no longer needed' }, { agent })
+  const synced = await state.tools.get('director_kanban').execute({ action: 'sync' }, { agent })
+  assert.equal(synced.ok !== false, true)
+
+  const cancelled = kanban.columns.find(column => column.title === 'Cancelled')
+  const done = kanban.columns.find(column => column.title === 'Done')
+  const cardId = synced.results[0].link.cardId
+  const card = kanban.cards.find(item => item.id === cardId)
+  assert.ok(card, 'the task must be mirrored')
+  assert.equal(card.columnId, cancelled.id, 'a cancelled card belongs in Cancelled')
+  assert.notEqual(card.columnId, done.id, 'a cancelled card is not a completed one')
+})
+
+test('reading the board never creates a column', async () => {
+  const { agent, kanban, state, callRoute } = directorHarness()
+  await state.tools.get('director_kanban').execute({ action: 'columns' }, { agent })
+  // An uninitialised board that a GET must not bootstrap: the sync is the
+  // writer, and a panel refresh is not.
+  kanban.columns = []
+  const answer = await callRoute('/sutra-orchestra/api/board')
+  assert.equal(answer.status, 200)
+  assert.equal(answer.body.ok, true)
+  assert.deepEqual(answer.body.columns.map(column => column.title), SEVEN)
+  assert.deepEqual(answer.body.columns.map(column => column.id), [null, null, null, null, null, null, null])
+  assert.equal(kanban.columns.length, 0, 'a read must not mutate the board')
+})
