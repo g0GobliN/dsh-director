@@ -45,7 +45,9 @@ record, and a merge that cannot happen without a PASS on the exact head commit.
   auditable through its session; when a plan stage declares `verify` commands the executor runs
   those commands itself through the host shell and records the real exit code and output digest.
   A measured record is what advances the stage, and a claim that disagrees with it holds the
-  card. Stages that declare no commands keep the claim-only behaviour.
+  card. The default plan measures its work stages (`npm test`); a stage that declares nothing
+  holds rather than advancing on its own sentence, unless the card was started with
+  `measure: "claimed"` — claim-only handling is an explicit choice, never the default.
 - The flow engine is not deleted: it becomes the executor of the default plan template, so the
   behaviour already covered by tests stays covered.
 

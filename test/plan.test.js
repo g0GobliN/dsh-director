@@ -28,9 +28,9 @@ test('the default plan carries the stage shape and today\'s gates', () => {
   const [implement, verify, repair, review, merge] = defaultPlan().stages
   // No stage declares a command by default: measurement is opt-in, and a card
   // that wants the executor to run something says so in its own plan (#34).
-  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: [] })
+  assert.deepEqual(implement, { id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: ['npm test'] })
   assert.deepEqual(verify, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
-  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: [] })
+  assert.deepEqual(repair, { id: 'repair', role: 'coder', gate: 'report', runsAfterFailure: true, verify: ['npm test'] })
   assert.deepEqual(review, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] })
   assert.deepEqual(merge, { id: 'merge', role: 'coder', gate: 'merge' })
 })
@@ -193,5 +193,12 @@ test('a verify command may not chain a second one', () => {
     const result = validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify: [command] }] })
     assert.equal(result.ok, false, command)
     assert.match(result.errors.join('\n'), /would chain a second command/)
+  }
+})
+
+test('a verify command may not span lines or redirect output', () => {
+  for (const command of ['npm test\nrm -rf .', 'npm test\r\necho x', 'npm test > /etc/passwd', 'npm test < input']) {
+    const result = validatePlan({ stages: [{ id: 'implement', role: 'coder', gate: 'report', verify: [command] }] })
+    assert.equal(result.ok, false, JSON.stringify(command))
   }
 })

@@ -153,13 +153,13 @@ test('only the executor can satisfy a stage: a claim never counts as a measureme
   assert.deepEqual(measuredPassing([failed]), [])
 })
 
-test('the default plan declares no commands, and a plan that declares one is measured', () => {
+test('the default plan measures its work stages, and a declared command is read back in order', () => {
   // Measurement is opt-in (issue #34): a default that ran `npm test` would make
   // every card pay ten minutes for a suite it may not own.
   const plan = defaultPlan()
   const stage = id => plan.stages.find(item => item.id === id)
-  assert.deepEqual(stage('implement').verify, [])
-  assert.deepEqual(stage('repair').verify, [])
+  assert.deepEqual(stage('implement').verify, ['npm test'])
+  assert.deepEqual(stage('repair').verify, ['npm test'])
   assert.equal(validatePlan(plan).ok, true)
 
   const declared = {

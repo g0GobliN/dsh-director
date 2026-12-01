@@ -782,15 +782,18 @@ test('a stage that declares no verify commands keeps the claim-only behaviour', 
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-verify-unmeasured')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  // Claim-only is now an explicit choice: this card declares a plan with no
+  // commands and says so, so it moves on its reported evidence (issue #34).
+  const plan = { stages: [{ id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: [] }, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] }, { id: 'review', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] }, { id: 'merge', role: 'coder', gate: 'merge' }] }
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   const report = (childId, text) => state.handlers.get('subagent/end')({ id: childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text }] })
   const checkerOf = task => task.assignee.split(':')[1]
 
   report(started.childId, 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   let task = await waitFor(taskNow, atStage('verify'), 'the verify stage')
-  // No stage of the default plan declares a command, so every stage moves on
-  // its claimed evidence, exactly as it did before measurement (issue #34).
+  // The stage declares nothing and the card asked for claim-only handling, so
+  // it moves on its reported evidence, exactly as it did before measurement.
   report(checkerOf(task), 'Re-ran the tests: green.\n\nEVIDENCE:\n- `npm test` exit 0\n\nDIRECTOR-VERDICT: PASS')
   task = await waitFor(taskNow, atStage('review'), 'the review stage')
   assert.equal(task.flow.stage, 'review')
@@ -801,7 +804,8 @@ test('a PASS with no command that ran holds the card and names the stage', async
   const { state } = harness()
   const spawn = toolOf(state, 'director_spawn')
   const agent = sessionAgent('session-evidence-missing')
-  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
+  const plan = { stages: [{ id: 'implement', role: 'coder', gate: 'report', runsAfterFailure: false, verify: [] }, { id: 'verify', role: 'qa', gate: 'verdict', runsAfterFailure: false, verify: [] }, { id: 'merge', role: 'coder', gate: 'merge' }] }
+  const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true, plan, measure: 'claimed' }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // A sentence is not a gate: this says PASS but names no command that ran.
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented the route.\n\nDIRECTOR-VERDICT: PASS' }] })

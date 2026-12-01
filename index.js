@@ -750,6 +750,17 @@ export function apply(ctx, config = {}) {
       void syncKanban(company.getTask(task.id), parent, 'flow')
       return
     }
+    // Measurement is the default for a card: a report stage that declares no
+    // command cannot be measured, so it does not advance on its own sentence
+    // unless the card asked for claim-only handling explicitly (issue #34).
+    if (verdict.verdict === 'pass' && currentStage?.gate === 'report' && !measuredStage && flow.measure !== 'claimed') {
+      settle({
+        status: 'REVIEW_REQUIRED',
+        blocker: `flow: stage "${flow.stage}" declares no verify command, so nothing can be measured; pass a plan with verify or start the card with measure: "claimed"`,
+      })
+      void syncKanban(company.getTask(task.id), parent, 'flow')
+      return
+    }
     if (verdict.verdict === 'pass' && !measuredStage && currentStage?.gate !== 'merge' && passingEvidence(evidence.entries).length === 0) {
       settle({
         status: 'REVIEW_REQUIRED',
@@ -1142,7 +1153,7 @@ export function apply(ctx, config = {}) {
           // default, so the card can say why its own plan was refused.
           const requested = args.plan ?? defaultPlan()
           const checked = validatePlan(requested)
-          return { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: checked.plan ?? requested, planErrors: checked.plan ? [] : checked.errors, spawned: { stage: 'implement', round: 1 } }
+          return { enabled: true, stage: 'implement', round: 1, maxRounds: company.config.flow?.maxRounds ?? 3, owner: agent.id, plan: checked.plan ?? requested, planErrors: checked.plan ? [] : checked.errors, measure: args.measure ?? 'measured', spawned: { stage: 'implement', round: 1 } }
         })() } : {}),
       }, 'ceo')
       const started = await startWorker(exec.agent, task, agent, exec.signal, {
