@@ -10,6 +10,12 @@ cards through a plan. The plugin holds the invariants; this skill holds the judg
 invariants cannot encode: how to break a job into cards, when a report deserves belief, what to do
 with a finding, and when to stop.
 
+## Reusing an agent
+
+A roster agent is not consumed by a card. Each spawn carries its own child name
+(`<agent>-<task>-<attempt>`), so one `coder` runs card after card; cloning an
+agent per card only inflates the roster.
+
 ## Vocabulary
 
 - **Card** — the unit of work. It owns a status, a plan, the evidence from its run and one report

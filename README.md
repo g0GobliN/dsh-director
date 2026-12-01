@@ -108,6 +108,10 @@ with `director_config`. The CEO is not a worker and is never counted.
 - Raising the limit takes effect immediately; queued work starts on
   `director_pump` or the next CEO turn.
 - Duplicate assignment of the same agent to the same task is refused.
+- A roster agent is reusable: each spawn gets its own child name
+  (`coder-<task>-<attempt>`), so a finished agent takes the next card without
+  being cloned. If the host already holds that name, the spawn retries once
+  with a random suffix instead of failing the card.
 - A crashed or stalled worker is detected by heartbeat age and releases its slot.
 
 ## Tools

@@ -79,6 +79,41 @@ function agentName(value) {
   return WORKER_NAME.test(candidate) ? candidate : 'worker'
 }
 
+// A child name is unique for the life of the parent session: the host refuses a
+// second child under a name it already handed out. The name therefore carries
+// the work, not only the role, so one roster agent can run a second card
+// without being cloned into a new agent first.
+function workerName(agentId, taskId, attempt) {
+  const base = agentName(agentId)
+  const work = String(taskId ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+    .slice(-6)
+  const suffix = [work, Number.isInteger(attempt) ? attempt : null].filter(Boolean).join('-')
+  if (suffix.length === 0) return base
+  const room = Math.max(4, 28 - suffix.length - 1)
+  const stem = base.slice(0, room).replace(/-+$/, '') || 'worker'
+  const candidate = `${stem}-${suffix}`
+  return WORKER_NAME.test(candidate) ? candidate : `worker-${suffix}`.slice(0, 32)
+}
+
+// The host is the only authority on which names are taken — a name can also be
+// held by a child this plugin did not create. One retry with a fresh suffix
+// keeps a card from failing over a name it cannot control.
+async function startWorkerChild(subagents, spec) {
+  let name = spec.name
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await subagents.startActivation({ ...spec, name })
+    } catch (error) {
+      const taken = /already used/i.test(String(error?.message ?? error ?? ''))
+      if (!taken || attempt === 2) throw error
+      name = `${name.slice(0, 27)}-${randomUUID().slice(0, 4)}`
+    }
+  }
+  return undefined
+}
+
 function json(res, status, value) {
   const body = JSON.stringify(value)
   res.statusCode = status
@@ -496,10 +531,10 @@ export function apply(ctx, config = {}) {
     }
     company.updateTask(task.id, { status: 'RUNNING', assignee: agent.id, attempts: (task.attempts ?? 0) + 1 }, 'ceo')
     try {
-      const started = await subagents.startActivation({
+      const started = await startWorkerChild(subagents, {
         provider: company.config.subagentProvider || 'spawn',
         label: task.subject.slice(0, 120),
-        name: agentName(agent.id),
+        name: workerName(agent.id, task.id, (task.attempts ?? 0) + 1),
         prompt: [{ type: 'text', text: workerPrompt(company, agent, task) }],
         parent: parentAgent,
         ...hostSignal(signal, reason => company.logEvent('worker/signal-ignored', { reason, taskId: task.id }, 'controller')),
