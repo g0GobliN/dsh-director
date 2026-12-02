@@ -23,15 +23,16 @@ until it reloads.
 
 | Surface | Value | Why it waits |
 | --- | --- | --- |
-| DSH package id | `dsh-director` (renamed to `sutra-orchestra`) | The profile links it by name (`~/.dsh/profiles/desktop/package.json`, `"dsh-director": "link:…"`). Renaming it silently breaks an installed profile until the link is rewritten in the same breath. |
+| Plugin entry id | `dsh-director` stays as the composition id | Settings written against the old id keep resolving, while the entry's `name` now points at the package that really owns the file (`sutra-orchestra`). The host reads a plugin's title, description and icon through the package that entry names, so an entry naming a different package loses its metadata and its icon. |
 | Tool ids | `orchestra_*` primary, `director_*` deprecated alias | Every prompt, skill, operator habit and the host's own permission surface names them. A rename needs one release that accepts both. |
 | State directory | `~/.dsh/director` (migrates to `~/.dsh/sutra-orchestra`) | Live state: tasks, workers, events, memory, merge allowances. Moving it needs a migration that copies once and keeps a fallback path. |
 | Agent names in a live team | `coder-ab`, `coder-board`, … | A name is bound to the session that created it; renaming mid-run loses the binding. |
 
 ## Order for the rename release
 
-1. Add `sutra-orchestra` as the package name and keep `dsh-director` as a published
-   alias for one release, so an installed profile keeps loading.
+1. Add `sutra-orchestra` as the package name and point the composition entry's
+   `name` at it, keeping `dsh-director` as the entry id and a published alias for
+   one release, so an installed profile keeps loading.
 2. Register both tool prefixes: `director_*` forwards to the same implementation as
    `orchestra_*`, with `director_*` marked deprecated in its description.
 3. Migrate state: if `~/.dsh/director` exists and `~/.dsh/sutra-orchestra` does not,

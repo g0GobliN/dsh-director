@@ -6,10 +6,10 @@ The host half and the client half load at different times. `plugin_manager` link
 
 If the entry is still missing:
 
-1. `plugin_manager({ action: 'list_plugins' })` and confirm `dsh-director` is present and enabled.
+1. `plugin_manager({ action: 'list_plugins' })` and confirm `sutra-orchestra` is present and enabled.
 2. Check `$DSH_HOME/profiles/<profile>/package.json` lists `dsh-director` (as a `link:` dependency or under `dsh.workspaces`) and that `node_modules/dsh-director` resolves to your checkout.
 3. Look for a client-side error in the page console. A syntax error in `client.js` stops the whole module factory; `node --check client.js` catches it.
-4. Reinstall: `plugin_manager({ action: 'remove_bundle', target: 'dsh-director' })` then install again.
+4. Reinstall: `plugin_manager({ action: 'remove_bundle', target: 'sutra-orchestra' })` then install again.
 
 ## The host API answers 401
 
@@ -132,8 +132,8 @@ Every update snapshots the previous object under `$DSH_HOME/director/agents/hist
 ## Reset or remove
 
 - Reset the company: stop the harness, move `$DSH_HOME/director` aside, restart. A fresh default company (limit 2, seeded roster) is created.
-- Remove the plugin: `plugin_manager({ action: 'remove_bundle', target: 'dsh-director' })`. The state directory is not deleted, so a later reinstall resumes the same company.
-- An installed bundle that fails to load can be disabled with `plugin_manager({ action: 'set_plugin', target: 'dsh-director', enabled: false })`.
+- Remove the plugin: `plugin_manager({ action: 'remove_bundle', target: 'sutra-orchestra' })`. The state directory is not deleted, so a later reinstall resumes the same company.
+- An installed bundle that fails to load can be disabled with `plugin_manager({ action: 'set_plugin', target: 'sutra-orchestra', enabled: false })`.
 
 ## Tests
 
