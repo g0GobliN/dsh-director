@@ -1801,7 +1801,12 @@ export function apply(ctx, config = {}) {
       if (req.method === 'POST' && path === 'board/sync') {
         if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
         try {
-          const open = company.listTasks().filter(task => !['COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status))
+          // A board sync is a catch-up, not a migration: bound the batch so a
+          // request can never run for an unbounded time, and say what was left.
+          const SYNC_BATCH = 200
+          const candidates = company.listTasks().filter(task => !['COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status))
+          const open = candidates.slice(0, SYNC_BATCH)
+          const remaining = candidates.length - open.length
           // One broken mirror must not abandon the cards after it: the count
           // of failures belongs in the answer, not in an exception.
           const failed = []
@@ -1813,7 +1818,7 @@ export function apply(ctx, config = {}) {
             }
           }
           await reconcileBoard(kanbanAgent, 'board-sync')
-          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, board: await directorBoard() })
+          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, remaining, board: await directorBoard() })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
