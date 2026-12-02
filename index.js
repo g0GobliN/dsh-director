@@ -190,6 +190,30 @@ export function apply(ctx, config = {}) {
   // ------------------------------------------------------- kanban projection
 
   let kanbanAgent = null
+  // The panel asks about a board, not about a tool call: it needs the agent of
+  // the session that opened it. A single global would answer with whichever
+  // session was created last, so the route keeps its own map and the tool paths
+  // keep the last agent they were handed.
+  const boardAgents = new Map()
+  const rememberBoardAgent = agent => {
+    if (!agent) return null
+    const id = sessionIdOf(agent)
+    boardAgents.set(id, agent)
+    return id
+  }
+  const boardAgentRefusal = () => (boardAgents.size
+    ? {
+        ok: false,
+        error: 'several sessions are open; name one with the x-sutra-session header',
+        sessions: [...boardAgents.keys()],
+      }
+    : { ok: false, error: 'no live agent has opened a Director turn yet' })
+  const boardAgentFor = req => {
+    const wanted = String(req?.headers?.['x-sutra-session'] ?? '')
+    if (wanted) return boardAgents.get(wanted) ?? null
+    if (boardAgents.size === 1) return [...boardAgents.values()][0]
+    return null
+  }
   // Terminal task statuses end a card's clock; a card that reached one keeps a
   // finishedAt even when its column is not the board's single completed column.
   const TERMINAL_STATUSES = ['COMPLETED', 'CANCELLED', 'FAILED']
@@ -202,12 +226,12 @@ export function apply(ctx, config = {}) {
    * the Director's own board route share it, so a refusal surfaces as an Error
    * instead of travelling on as an empty board.
    */
-  const kanbanCall = async (tool, args) => {
-    if (!kanbanAgent) throw new Error('no live agent context for kanban sync')
+  const kanbanCall = async (tool, args, agent = kanbanAgent) => {
+    if (!agent) throw new Error('no live agent context for kanban sync')
     const outcome = await ctx.tools.execute({
       calls: [{ type: 'tool-call', id: `director-kanban-${randomUUID()}`, name: tool, arguments: JSON.stringify(args) }],
       signal: new AbortController().signal,
-      agent: kanbanAgent,
+      agent,
     })
     const first = outcome?.results?.[0]?.result
     if (first?.isError) throw new Error(textOf(first.content) || `${tool} failed`)
@@ -263,9 +287,8 @@ export function apply(ctx, config = {}) {
   async function syncKanban(task, agent, reason) {
     if (!task || company.config.kanban?.enabled === false) return null
     if (!agent) return null
-    kanbanAgent = agent
     try {
-      const link = await kanban.syncTask(task)
+      const link = await kanban.syncTask(task, agent)
       if (link?.cardId && link.cardId !== task.kanbanCardId) {
         company.updateTask(task.id, { kanbanCardId: link.cardId }, 'director')
       }
@@ -280,14 +303,14 @@ export function apply(ctx, config = {}) {
           // The agent is part of the key, not only the worker: a card handed to
           // another agent with the same (or no) worker must update its owner.
           if (transition || previous?.agentId !== agentId || previous?.workerId !== (workerId ?? null)) {
-            await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) })
+            await kanbanCall('kanban_update_card', { id: link.cardId, agentId, ...(workerId ? { workerId } : {}) }, agent)
             stampedCards.set(link.cardId, { status: task.status, agentId, workerId: workerId ?? null, taskId: task.id })
           }
           // Only a transition moves the clock: a repeated sync of a running card
           // must not keep resetting the start it already has.
           if (transition) {
             if (task.status === 'RUNNING') {
-              await kanbanCall('kanban_heartbeat', { cardId: link.cardId })
+              await kanbanCall('kanban_heartbeat', { cardId: link.cardId }, agent)
             } else if (TERMINAL_STATUSES.includes(task.status)) {
               // The target column carries the finish: moving there stamps
               // finishedAt, and the board's own guard then agrees with the
@@ -295,9 +318,9 @@ export function apply(ctx, config = {}) {
               // cancelled or failed card is not a completed one: it lands in
               // its own column, never in Done.
               const target = task.status === 'COMPLETED' ? 'done' : task.status === 'CANCELLED' ? 'cancelled' : 'failed'
-              const columns = await kanban.ensureColumns()
+              const columns = await kanban.ensureColumns(false, agent)
               const columnId = columns.get(target)
-              if (columnId) await kanbanCall('kanban_move_card', { id: link.cardId, columnId })
+              if (columnId) await kanbanCall('kanban_move_card', { id: link.cardId, columnId }, agent)
               else company.logEvent('kanban/column-missing', { taskId: task.id, target }, 'director')
             }
           }
@@ -367,7 +390,10 @@ export function apply(ctx, config = {}) {
     if (!dueForSweep(company.lastSweepAt(), now, policy.sweepEveryMs)) {
       return { skipped: 'throttled', purged: [] }
     }
-    if (agent) kanbanAgent = agent
+    if (agent) {
+      kanbanAgent = agent
+      rememberBoardAgent(agent)
+    }
     const { purge } = purgeable(company.listTasks(), {
       now,
       terminalAfterMs: policy.terminalAfterMs,
@@ -386,7 +412,7 @@ export function apply(ctx, config = {}) {
           // orphaned on the board with no way to find it again.
           if (!kanbanAgent) continue
           try {
-            await kanban.deleteCard(task.kanbanCardId)
+            await kanban.deleteCard(task.kanbanCardId, kanbanAgent)
           } catch (error) {
             company.logEvent('kanban/failed', { taskId: entry.id, cardId: task.kanbanCardId, reason: 'retention', error: String(error?.message ?? error) }, 'director')
             continue
@@ -422,6 +448,7 @@ export function apply(ctx, config = {}) {
     if (!force && now - lastReviewAt < 60_000) return []
     lastReviewAt = now
     kanbanAgent = agent ?? kanbanAgent
+    rememberBoardAgent(agent ?? kanbanAgent)
     try {
       const created = improver.review('ceo')
       if (created.length) {
@@ -475,6 +502,7 @@ export function apply(ctx, config = {}) {
     // board the moment the host opens, instead of erroring until someone
     // happens to call a Director tool first.
     kanbanAgent = agent
+    rememberBoardAgent(agent)
     const file = join(company.dir.sessions, `${sessionId}.json`)
     if (!existsSync(file)) {
       mkdirSync(company.dir.sessions, { recursive: true })
@@ -1181,10 +1209,10 @@ export function apply(ctx, config = {}) {
    * stray drag must not orphan a live child.
    */
   async function reconcileBoard(parent, reason) {
-    if (reconciling || company.config.kanban?.enabled === false || !kanbanAgent) return []
+    if (reconciling || company.config.kanban?.enabled === false || !parent) return []
     reconciling = true
     try {
-      const value = await kanbanCall('kanban_get')
+      const value = await kanbanCall('kanban_get', {}, parent)
       const board = value?.board ?? value
       const titles = new Map((board?.columns ?? []).map(column => [column.id, column.title ?? column.name ?? '']))
       const cards = board?.cards ?? []
@@ -1523,13 +1551,14 @@ export function apply(ctx, config = {}) {
     },
     async execute(args, exec) {
       kanbanAgent = exec?.agent ?? kanbanAgent
+      rememberBoardAgent(kanbanAgent)
       if (!kanbanAgent) throw new Error('director_kanban requires a live agent context')
       if (args.action === 'columns') {
-        const ids = await kanban.ensureColumns(true)
+        const ids = await kanban.ensureColumns(true, kanbanAgent)
         return { columns: [...ids].map(([title, id]) => ({ title, id })) }
       }
       if (args.action === 'board') {
-        const board = await kanban.board(true)
+        const board = await kanban.board(true, kanbanAgent)
         const columns = parseBoard(board).map(column => ({
           id: column.id,
           title: column.title,
@@ -1694,10 +1723,11 @@ export function apply(ctx, config = {}) {
   // and the first sync is the step that bootstraps an empty board.
   const BOARD_COLUMNS = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed']
 
-  async function directorBoard() {
-    // The route reads with the agent a Director turn already proved live; it must
-    // never overwrite that context, or any GET could steer the next sync.
-    const value = await kanban.board(true)
+  async function directorBoard(agent) {
+    // The route reads with the session that asked. The read is scoped to that
+    // agent and never overwrites the shared tool context, so a GET cannot steer
+    // the next sync.
+    const value = await kanban.board(true, agent)
     const columns = boardColumnsOf(value)
     const cards = boardCardsOf(value)
     const tasks = new Map(company.listTasks().map(task => [task.id, task]))
@@ -1748,9 +1778,10 @@ export function apply(ctx, config = {}) {
         })
       }
       if (req.method === 'GET' && path === 'board') {
-        if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        const boardAgent = boardAgentFor(req)
+        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
         try {
-          return json(res, 200, await directorBoard())
+          return json(res, 200, await directorBoard(boardAgent))
         } catch (error) {
           // The panel polls this every fifteen seconds: one malformed card must
           // answer an error the panel can render, not a 500 it cannot read.
@@ -1766,8 +1797,12 @@ export function apply(ctx, config = {}) {
         const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : ''
         const wanted = String(body.column ?? '').trim()
         if (!cardId || !wanted) return json(res, 400, { ok: false, error: 'board/move needs { cardId, column }' })
+        // A malformed request is answered before the session is resolved: the
+        // payload is wrong whichever board it was aimed at.
+        const boardAgent = boardAgentFor(req)
+        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
         try {
-          const value = await kanban.board(true)
+          const value = await kanban.board(true, boardAgent)
           const columns = boardColumnsOf(value)
           const cards = boardCardsOf(value)
           const meant = wanted.toLowerCase()
@@ -1781,11 +1816,11 @@ export function apply(ctx, config = {}) {
           if (!cards.some(card => String(card.id) === cardId)) {
             return json(res, 400, { ok: false, error: `unknown card "${cardId}"` })
           }
-          await kanbanCall('kanban_move_card', { cardId, columnId: column.id })
-          // The card moving without its task is a half-done action: report it
-          // as a failure instead of answering 200 and leaving the record stale.
-          if (kanbanAgent) await reconcileBoard(kanbanAgent, 'board-move')
-          return json(res, 200, { ok: true, column: column.title, board: await directorBoard() })
+          await kanbanCall('kanban_move_card', { cardId, columnId: column.id }, boardAgent)
+          // The card has moved by this point: a reconcile failure is logged by
+          // reconcileBoard and must not turn a completed move into a 400.
+          await reconcileBoard(boardAgent, 'board-move')
+          return json(res, 200, { ok: true, column: column.title, board: await directorBoard(boardAgent) })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
@@ -1796,15 +1831,18 @@ export function apply(ctx, config = {}) {
         const text = typeof body.text === 'string' ? body.text.trim() : ''
         if (!cardId || !text) return json(res, 400, { ok: false, error: 'board/comment needs { cardId, text }' })
         if (text.length > 2000) return json(res, 400, { ok: false, error: 'a card comment is limited to 2000 characters' })
+        const boardAgent = boardAgentFor(req)
+        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
         try {
-          await kanbanCall('kanban_add_comment', { id: cardId, content: text })
-          return json(res, 200, { ok: true, board: await directorBoard() })
+          await kanbanCall('kanban_add_comment', { id: cardId, content: text }, boardAgent)
+          return json(res, 200, { ok: true, board: await directorBoard(boardAgent) })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
       }
       if (req.method === 'POST' && path === 'board/sync') {
-        if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        const boardAgent = boardAgentFor(req)
+        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
         try {
           // A board sync is a catch-up, not a migration: bound the batch so a
           // request can never run for an unbounded time, and say what was left.
@@ -1817,13 +1855,13 @@ export function apply(ctx, config = {}) {
           const failed = []
           for (const task of open) {
             try {
-              await syncKanban(task, kanbanAgent, 'board-sync')
+              await syncKanban(task, boardAgent, 'board-sync')
             } catch (error) {
               failed.push({ taskId: task.id, reason: String(error?.message ?? error) })
             }
           }
-          await reconcileBoard(kanbanAgent, 'board-sync')
-          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, remaining, board: await directorBoard() })
+          await reconcileBoard(boardAgent, 'board-sync')
+          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, remaining, board: await directorBoard(boardAgent) })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
@@ -1855,8 +1893,8 @@ export function apply(ctx, config = {}) {
       if (req.method === 'POST' && path === 'kanban') {
         const body = await readBody(req)
         if (body.action !== 'sync') return json(res, 400, { ok: false, error: 'only action=sync is supported' })
-        const agent = kanbanAgent
-        if (!agent) return json(res, 409, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        const agent = boardAgentFor(req)
+        if (!agent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
         const open = company.listTasks().filter(task => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').slice(0, body.limit ?? 20)
         let synced = 0
         for (const task of open) if (await syncKanban(task, agent, 'owner')) synced += 1

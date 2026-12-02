@@ -540,10 +540,39 @@ test('the board answers as soon as a session starts, before any Director tool ru
   route.handler({ method: 'GET', url: '/sutra-orchestra/api/board' }, response)
   for (let turn = 0; turn < 50 && !response.body; turn += 1) await new Promise(resolve => setTimeout(resolve, 10))
   if (!response.body) assert.fail(`empty body, status ${response.statusCode}`)
-  const payload = JSON.parse(response.body)
+  let payload
+  try {
+    payload = JSON.parse(response.body)
+  } catch {
+    assert.fail(`the board did not answer JSON: ${String(response.body).slice(0, 200)}`)
+  }
   assert.equal(response.statusCode, 200, `the board answers without a prior tool call: ${response.body.slice(0, 200)}`)
   assert.equal(payload.columns.length, 8, 'the eight columns are always described')
   assert.ok(payload.fetchedAt, 'the answer carries when it was read')
+})
+
+test('two open sessions are told apart instead of sharing one board', async () => {
+  const { state } = harness()
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-one'), source: 'user' })
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-two'), source: 'user' })
+  const route = state.routes[0]
+  const read = async headers => {
+    const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+    route.handler({ method: 'GET', url: '/sutra-orchestra/api/board', headers }, response)
+    for (let turn = 0; turn < 50 && !response.body; turn += 1) await new Promise(resolve => setTimeout(resolve, 10))
+    if (!response.body) assert.fail(`empty body, status ${response.statusCode}`)
+    try {
+      return { status: response.statusCode, payload: JSON.parse(response.body) }
+    } catch {
+      assert.fail(`the board did not answer JSON: ${String(response.body).slice(0, 200)}`)
+    }
+  }
+  const ambiguous = await read({})
+  assert.equal(ambiguous.status, 409, 'an unnamed request is refused when two sessions exist')
+  assert.deepEqual(ambiguous.payload.sessions.sort(), ['sess-one', 'sess-two'])
+  const named = await read({ 'x-sutra-session': 'sess-one' })
+  assert.equal(named.status, 200, 'a named request is answered for that session')
+  assert.equal(named.payload.columns.length, 8)
 })
 
 test('a client can comment on a card and move it over the API', async () => {
