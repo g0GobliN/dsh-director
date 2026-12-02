@@ -530,6 +530,60 @@ test('the board write routes refuse a request they cannot act on', async () => {
   assert.match(sync.body.error, /no live agent/)
 })
 
+test('the board answers as soon as a session starts, before any Director tool runs', async () => {
+  const { state } = harness()
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-early'), source: 'user' })
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  // The registered handler answers the host without blocking it (`void route(...)`),
+  // so the reply arrives on the next turns of the loop, not when handler() returns.
+  route.handler({ method: 'GET', url: '/sutra-orchestra/api/board' }, response)
+  for (let turn = 0; turn < 50 && !response.body; turn += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  if (!response.body) assert.fail(`empty body, status ${response.statusCode}`)
+  let payload
+  try {
+    payload = JSON.parse(response.body)
+  } catch {
+    assert.fail(`the board did not answer JSON: ${String(response.body).slice(0, 200)}`)
+  }
+  assert.equal(response.statusCode, 200, `the board answers without a prior tool call: ${response.body.slice(0, 200)}`)
+  assert.equal(payload.columns.length, 8, 'the eight columns are always described')
+  assert.ok(payload.fetchedAt, 'the answer carries when it was read')
+})
+
+test('two open sessions are told apart instead of sharing one board', async () => {
+  const { state } = harness()
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-one'), source: 'user' })
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-two'), source: 'user' })
+  const route = state.routes[0]
+  const read = async headers => {
+    const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+    route.handler({ method: 'GET', url: '/sutra-orchestra/api/board', headers }, response)
+    for (let turn = 0; turn < 50 && !response.body; turn += 1) await new Promise(resolve => setTimeout(resolve, 10))
+    if (!response.body) assert.fail(`empty body, status ${response.statusCode}`)
+    try {
+      return { status: response.statusCode, payload: JSON.parse(response.body) }
+    } catch {
+      assert.fail(`the board did not answer JSON: ${String(response.body).slice(0, 200)}`)
+    }
+  }
+  const ambiguous = await read({})
+  assert.equal(ambiguous.status, 409, 'an unnamed request is refused when two sessions exist')
+  assert.equal(ambiguous.payload.sessions, undefined, 'a refusal does not enumerate session ids')
+  const unknown = await read({ 'x-sutra-session': 'sess-gone' })
+  assert.equal(unknown.status, 404, 'a named session that is not open is refused as unknown')
+  state.handlers.get('agent/disposed')({ agent: sessionAgent('sess-two') })
+  const afterDispose = await read({})
+  assert.equal(afterDispose.status, 200, 'the remaining session answers once the other is disposed')
+  const foreign = await read({ origin: 'https://evil.example' })
+  assert.equal(foreign.status, 403, 'a request from another page origin is refused')
+  const local = await read({ origin: 'http://127.0.0.1:3080' })
+  assert.equal(local.status, 200, 'a request from this host is answered')
+  const named = await read({ 'x-sutra-session': 'sess-one' })
+  assert.equal(named.status, 200, 'a named request is answered for that session')
+  assert.equal(named.payload.columns.length, 8)
+})
+
 test('a client can comment on a card and move it over the API', async () => {
   const { state } = harness()
   const kanban = toolOf(state, 'orchestra_kanban')
