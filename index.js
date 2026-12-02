@@ -470,6 +470,11 @@ export function apply(ctx, config = {}) {
     if (root !== agent) return
     const sessionId = sessionIdOf(agent)
     ceoBySession.set(sessionId, agent)
+    // A session's root agent is the only context the board needs, and it
+    // exists before any tool runs: taking it here means the panel shows the
+    // board the moment the host opens, instead of erroring until someone
+    // happens to call a Director tool first.
+    kanbanAgent = agent
     const file = join(company.dir.sessions, `${sessionId}.json`)
     if (!existsSync(file)) {
       mkdirSync(company.dir.sessions, { recursive: true })

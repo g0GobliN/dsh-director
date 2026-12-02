@@ -530,6 +530,22 @@ test('the board write routes refuse a request they cannot act on', async () => {
   assert.match(sync.body.error, /no live agent/)
 })
 
+test('the board answers as soon as a session starts, before any Director tool runs', async () => {
+  const { state } = harness()
+  state.handlers.get('agent/created')({ agent: sessionAgent('sess-early'), source: 'user' })
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  // The registered handler answers the host without blocking it (`void route(...)`),
+  // so the reply arrives on the next turns of the loop, not when handler() returns.
+  route.handler({ method: 'GET', url: '/sutra-orchestra/api/board' }, response)
+  for (let turn = 0; turn < 50 && !response.body; turn += 1) await new Promise(resolve => setTimeout(resolve, 10))
+  if (!response.body) assert.fail(`empty body, status ${response.statusCode}`)
+  const payload = JSON.parse(response.body)
+  assert.equal(response.statusCode, 200, `the board answers without a prior tool call: ${response.body.slice(0, 200)}`)
+  assert.equal(payload.columns.length, 8, 'the eight columns are always described')
+  assert.ok(payload.fetchedAt, 'the answer carries when it was read')
+})
+
 test('a client can comment on a card and move it over the API', async () => {
   const { state } = harness()
   const kanban = toolOf(state, 'orchestra_kanban')
