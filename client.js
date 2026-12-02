@@ -6,7 +6,7 @@
  * the persisted company state; nothing here is display-only.
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-director',
+  id: 'sutra-orchestra',
   factory(require) {
     const React = require('react')
     const h = React.createElement
