@@ -1294,10 +1294,14 @@ export function apply(ctx) {
         card.claimToken = randomUUID()
         card.claimExpiresAt = now + ttl
         record(board, { cardId: card.id, type: 'card_claimed', source: actor, meta: { owner, expiresAt: new Date(card.claimExpiresAt).toISOString() } })
-        await save(workspace, session)
+        if (!(await save(workspace, session))) {
+          return result({ error: 'Claim could not be saved; the card keeps its previous lease' })
+        }
         return result({
           cardId: card.id,
           card: cloneBoard(board).cards.find((c) => c.id === card.id),
+          claimToken: card.claimToken,
+          claimExpiresAt: card.claimExpiresAt,
           message: 'Card claimed by ' + owner,
         })
       }
@@ -1326,16 +1330,20 @@ export function apply(ctx) {
         if (a.claimToken !== undefined && a.claimToken !== null && card.claimToken !== a.claimToken) {
           return result({ error: 'Heartbeat claim token does not match the current holder' })
         }
-        card.lastHeartbeatAt = at
         // A claim lives only as long as its holder keeps proving it: a
         // heartbeat carrying the token renews the lease, and any other
-        // token is refused rather than silently taking the card over.
-        if (a.claimToken !== undefined && a.claimToken !== null) {
-          const ttl = a.ttlMs === undefined || a.ttlMs === null ? DEFAULT_CLAIM_TTL_MS : a.ttlMs
-          if (!Number.isSafeInteger(ttl) || ttl <= 0) return result({ error: 'Claim ttlMs must be a positive integer' })
-          card.claimExpiresAt = Date.now() + ttl
+        // token is refused rather than silently taking the card over. The
+        // lease is validated before the clock moves, so a refusal is inert.
+        const renewing = a.claimToken !== undefined && a.claimToken !== null
+        const ttl = a.ttlMs === undefined || a.ttlMs === null ? DEFAULT_CLAIM_TTL_MS : a.ttlMs
+        if (renewing && (!Number.isSafeInteger(ttl) || ttl <= 0)) {
+          return result({ error: 'Claim ttlMs must be a positive integer' })
         }
-        await save(workspace, session)
+        card.lastHeartbeatAt = at
+        if (renewing) card.claimExpiresAt = Date.now() + ttl
+        if (!(await save(workspace, session))) {
+          return result({ error: 'Heartbeat could not be saved; the card was not changed' })
+        }
         return result({
           cardId: card.id,
           card: cloneBoard(board).cards.find((c) => c.id === card.id),
