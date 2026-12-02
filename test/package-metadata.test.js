@@ -77,3 +77,12 @@ test('the host inserts the entry under the name the client bundle registers', ()
   assert.equal(entry.name, registered[1], 'the client module lookup uses the inserted entry name')
   assert.equal(registered[1], manifest.name)
 })
+
+test('the package metadata points at the canonical repository', () => {
+  const manifest = packageJson(root)
+  const canonical = 'https://github.com/g0GobliN/sutra-orchestra'
+
+  assert.match(manifest.repository.url, /github\.com\/g0GobliN\/sutra-orchestra\.git$/)
+  assert.equal(manifest.homepage, `${canonical}#readme`)
+  assert.equal(manifest.bugs.url, `${canonical}/issues`)
+})
