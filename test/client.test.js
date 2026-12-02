@@ -34,7 +34,8 @@ function loadClient(calls = []) {
 
 test('the client bundle registers a factory with the package id', () => {
   const { registration } = loadClient()
-  assert.equal(registration.id, 'dsh-director')
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(registration.id, manifest.name)
   assert.equal(typeof registration.factory, 'function')
 })
 

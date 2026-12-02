@@ -52,3 +52,18 @@ test('the board entry names the board package as well', () => {
 
   assert.equal(entry.name, packageJson(board).name)
 })
+
+test('the control-centre client bundle registers under the package name', () => {
+  const source = readFileSync(resolve(root, 'client.js'), 'utf8')
+  const registered = source.match(/__ModuleLoader__\.load\(\{\s*id:\s*'([^']+)'/)
+  assert.ok(registered, 'client.js registers a module')
+  assert.equal(registered[1], packageJson(root).name, 'the host creates the module by the inserted entry name')
+})
+
+test('the board client bundle registers under the board package name', () => {
+  const board = resolve(root, 'board')
+  const source = readFileSync(resolve(board, 'lib/client.js'), 'utf8')
+  const registered = source.match(/__ModuleLoader__\.load\(\{\s*id:\s*"([^"]+)"/)
+  assert.ok(registered, 'board/lib/client.js registers a module')
+  assert.equal(registered[1], packageJson(board).name, 'the host creates the module by the inserted entry name')
+})
