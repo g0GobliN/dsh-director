@@ -922,7 +922,7 @@ export function apply(ctx) {
     activities: Array.isArray(b.activities) ? b.activities.map((a) => ({ ...a })) : [],
     }
   }
-  const summaryOfClone = (clone) => ({
+  const summaryOfClone = (clone, at = Date.now()) => ({
     completedColumnId: clone.completedColumnId,
     columns: clone.columns.map((c) => ({
       id: c.id,
@@ -948,7 +948,7 @@ export function apply(ctx) {
       claimExpiresAt: c.claimExpiresAt ?? null,
       claimToken: c.claimToken ?? null,
       legacyImported: c.legacyImported === true,
-      overrun: c.overrun === true,
+      overrun: cardOverrun(clone, c, at),
       commentCount: c.comments.length,
       imageCount: c.images.length,
       comments: c.comments.map((comment) => ({ content: comment.content, createdAt: comment.createdAt })),
@@ -1224,10 +1224,11 @@ export function apply(ctx) {
           card.finishedAt = terminal ? card.completedAt ?? at : null
         }
         if (terminal) {
+          const hadClaim = card.claimOwner != null || card.claimExpiresAt != null || card.claimToken != null
           card.claimOwner = null
           card.claimExpiresAt = null
           card.claimToken = null
-          record(board, { cardId: card.id, type: 'card_claim_cleared', source: actor })
+          if (hadClaim) record(board, { cardId: card.id, type: 'card_claim_cleared', source: actor })
         }
         const inCol = board.cards.filter((c) => c.columnId === target.id)
         const toIndex = typeof a.toIndex === 'number' && Number.isFinite(a.toIndex)
@@ -1257,6 +1258,17 @@ export function apply(ctx) {
           return result({
             error: 'Card is claimed by ' + card.claimOwner + ' until ' + new Date(card.claimExpiresAt).toISOString(),
             card: cloneBoard(board).cards.find((c) => c.id === card.id),
+          })
+        }
+        if (claimIsLive(card, now) && card.claimOwner === owner) {
+          // The holder asking again keeps the lease it already has: a rotated
+          // token would invalidate the heartbeat a live worker is holding.
+          return result({
+            cardId: card.id,
+            card: cloneBoard(board).cards.find((c) => c.id === card.id),
+            claimToken: card.claimToken,
+            claimExpiresAt: card.claimExpiresAt,
+            message: 'Card is already claimed by ' + owner + '; the existing lease stands',
           })
         }
         card.claimOwner = owner
@@ -1290,6 +1302,11 @@ export function apply(ctx) {
         }
         const at = a.at === undefined || a.at === null ? new Date().toISOString() : a.at
         if (!isCanonicalIso(at)) return result({ error: 'Card lastHeartbeatAt must be an ISO timestamp' })
+        // A refused heartbeat must leave the card untouched: validate the lease
+        // first, then move the clock.
+        if (a.claimToken !== undefined && a.claimToken !== null && card.claimToken !== a.claimToken) {
+          return result({ error: 'Heartbeat claim token does not match the current holder' })
+        }
         card.lastHeartbeatAt = at
         // A claim lives only as long as its holder keeps proving it: a
         // heartbeat carrying the token renews the lease, and any other

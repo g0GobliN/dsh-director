@@ -222,7 +222,12 @@ test('a version 6 board migrates with empty timing fields', async () => {
   for (const field of ['startedAt', 'lastHeartbeatAt', 'finishedAt', 'agentId', 'workerId']) {
     assert.equal(card[field], null, `${field} must start empty on a migrated card`)
   }
-  const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  let saved
+  try {
+    saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  } catch (err) {
+    assert.fail('the saved board must be readable JSON: ' + err.message)
+  }
   assert.equal(saved.schemaVersion, 8)
 })
 
