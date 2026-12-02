@@ -34,7 +34,12 @@ function loadClient(calls = []) {
 
 test('the client bundle registers a factory with the package id', () => {
   const { registration } = loadClient()
-  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  let manifest
+  try {
+    manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  } catch (error) {
+    assert.fail(`package.json is not readable JSON: ${error.message}`)
+  }
   assert.equal(registration.id, manifest.name)
   assert.equal(typeof registration.factory, 'function')
 })
