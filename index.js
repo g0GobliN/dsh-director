@@ -1752,6 +1752,54 @@ export function apply(ctx, config = {}) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
       }
+      // The board is the place work is moved by hand, so the same three
+      // actions the panel offers are available over the API: move a card,
+      // comment on it, and ask the mirror to catch up. Each answers with the
+      // board the panel will render next, so a client never guesses.
+      if (req.method === 'POST' && path === 'board/move') {
+        const body = await readBody(req)
+        const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : ''
+        const wanted = String(body.column ?? '').trim()
+        if (!cardId || !wanted) return json(res, 400, { ok: false, error: 'board/move needs { cardId, column }' })
+        try {
+          const value = await kanban.board(true)
+          const columns = boardColumnsOf(value)
+          const meant = wanted.toLowerCase()
+          const column = columns.find(item => String(item.id) === wanted) ?? columns.find(item => String(item.title).trim().toLowerCase() === meant)
+          if (!column) {
+            return json(res, 400, { ok: false, error: `unknown column "${wanted}"`, columns: columns.map(item => item.title) })
+          }
+          await kanbanCall('kanban_move_card', { cardId, columnId: column.id })
+          const moved = kanbanAgent ? await reconcileBoard(kanbanAgent, 'board-move').then(() => true).catch(() => false) : false
+          return json(res, 200, { ok: true, column: column.title, moved, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      if (req.method === 'POST' && path === 'board/comment') {
+        const body = await readBody(req)
+        const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : ''
+        const text = typeof body.text === 'string' ? body.text.trim() : ''
+        if (!cardId || !text) return json(res, 400, { ok: false, error: 'board/comment needs { cardId, text }' })
+        if (text.length > 2000) return json(res, 400, { ok: false, error: 'a card comment is limited to 2000 characters' })
+        try {
+          await kanbanCall('kanban_add_comment', { id: cardId, content: text })
+          return json(res, 200, { ok: true, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      if (req.method === 'POST' && path === 'board/sync') {
+        if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        try {
+          const open = company.listTasks().filter(task => !['COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status))
+          for (const task of open) await syncKanban(task, kanbanAgent, 'board-sync')
+          await reconcileBoard(kanbanAgent, 'board-sync')
+          return json(res, 200, { ok: true, synced: open.length, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
       if (req.method === 'POST' && path === 'config') {
         const body = await readBody(req)
         return json(res, 200, { ok: true, config: company.updateConfig(body.patch ?? body, 'owner') })
