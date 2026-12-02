@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { matchCardSearch } from './search.js'
+import * as workflowPlugin from './workflow/index.js'
 
 /**
  * dsh-kanban: DSH bundle host plugin (standard Cordis function plugin).
@@ -487,6 +488,11 @@ export function parseBoardText(text) {
 }
 
 export function apply(ctx) {
+  // The workflow half used to be a second Loader entry for this same package,
+  // which made the client module registry compose the same client bundle twice
+  // and throw "duplicate factory registration". Mount it as a child plugin of
+  // this single entry instead.
+  if (typeof ctx.plugin === 'function') ctx.plugin(workflowPlugin)
   const getFs = () => ctx.get('fs')
   const getPolicy = () => ctx.get('sandboxPolicy')
   const getWorkspaceRegistry = () => ctx.get('workspaceRegistry')
