@@ -21,6 +21,7 @@ test('the bundled board admits the DSH releases it can run on', () => {
 // silently contributes no sidebar entry or panel.
 test('the board client registers under the package name the host composes', () => {
   const source = readFileSync(new URL('../board/lib/client.js', import.meta.url), 'utf8')
-  const ids = [...source.matchAll(/\n\s*id:\s*"([^"]+)",/g)].map(match => match[1])
-  assert.deepEqual(ids.slice(0, 1), [board.name], 'the module id equals the package name')
+  const registered = source.match(/__ModuleLoader__\.load\(\{\s*id:\s*"([^"]+)"/)
+  assert.ok(registered, 'the bundle opens a loader registration')
+  assert.equal(registered[1], board.name, 'the module id equals the package name')
 })

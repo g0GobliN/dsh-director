@@ -1,4 +1,4 @@
-if (!window.__SO_KANBAN_CLIENT_LOADED__) { window.__SO_KANBAN_CLIENT_LOADED__ = 1;
+if (typeof window !== 'undefined' && !window.__SO_KANBAN_CLIENT_LOADED__) { window.__SO_KANBAN_CLIENT_LOADED__ = 1;
 window.__ModuleLoader__.load({
   id: "sutra-orchestra-board",
   factory: function (require) {

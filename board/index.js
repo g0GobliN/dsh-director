@@ -492,7 +492,7 @@ export function apply(ctx) {
   // which made the client module registry compose the same client bundle twice
   // and throw "duplicate factory registration". Mount it as a child plugin of
   // this single entry instead.
-  if (typeof ctx.plugin === 'function') ctx.plugin(workflowPlugin)
+  if (typeof ctx.plugin === 'function') ctx.plugin({ name: workflowPlugin.name, inject: workflowPlugin.inject, apply: workflowPlugin.apply })
   const getFs = () => ctx.get('fs')
   const getPolicy = () => ctx.get('sandboxPolicy')
   const getWorkspaceRegistry = () => ctx.get('workspaceRegistry')
