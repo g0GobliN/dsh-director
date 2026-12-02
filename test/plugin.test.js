@@ -569,7 +569,12 @@ test('two open sessions are told apart instead of sharing one board', async () =
   }
   const ambiguous = await read({})
   assert.equal(ambiguous.status, 409, 'an unnamed request is refused when two sessions exist')
-  assert.deepEqual(ambiguous.payload.sessions.sort(), ['sess-one', 'sess-two'])
+  assert.equal(ambiguous.payload.sessions, undefined, 'a refusal does not enumerate session ids')
+  const unknown = await read({ 'x-sutra-session': 'sess-gone' })
+  assert.equal(unknown.status, 404, 'a named session that is not open is refused as unknown')
+  state.handlers.get('agent/disposed')({ agent: sessionAgent('sess-two') })
+  const afterDispose = await read({})
+  assert.equal(afterDispose.status, 200, 'the remaining session answers once the other is disposed')
   const named = await read({ 'x-sutra-session': 'sess-one' })
   assert.equal(named.status, 200, 'a named request is answered for that session')
   assert.equal(named.payload.columns.length, 8)

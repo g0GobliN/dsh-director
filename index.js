@@ -194,25 +194,48 @@ export function apply(ctx, config = {}) {
   // the session that opened it. A single global would answer with whichever
   // session was created last, so the route keeps its own map and the tool paths
   // keep the last agent they were handed.
+  //
+  // Entries are kept live, not forever: a session that has not asked for a day
+  // expires, `agent/disposed` drops its session at once, and the route reads
+  // only live entries. A refusal says how many sessions are open, never which:
+  // the map sits behind the host's own authenticated web server, but a session
+  // id must not travel in an error body.
+  const BOARD_AGENT_TTL_MS = 24 * 60 * 60 * 1000
   const boardAgents = new Map()
   const rememberBoardAgent = agent => {
     if (!agent) return null
     const id = sessionIdOf(agent)
-    boardAgents.set(id, agent)
+    boardAgents.set(id, { agent, at: Date.now() })
     return id
   }
-  const boardAgentRefusal = () => (boardAgents.size
-    ? {
-        ok: false,
-        error: 'several sessions are open; name one with the x-sutra-session header',
-        sessions: [...boardAgents.keys()],
-      }
-    : { ok: false, error: 'no live agent has opened a Director turn yet' })
+  const liveBoardAgents = () => {
+    const cutoff = Date.now() - BOARD_AGENT_TTL_MS
+    for (const [id, entry] of boardAgents) if (!(entry.at > cutoff)) boardAgents.delete(id)
+    return [...boardAgents.entries()]
+  }
+  const forgetBoardAgent = agent => {
+    if (agent) boardAgents.delete(sessionIdOf(agent))
+  }
   const boardAgentFor = req => {
     const wanted = String(req?.headers?.['x-sutra-session'] ?? '')
-    if (wanted) return boardAgents.get(wanted) ?? null
-    if (boardAgents.size === 1) return [...boardAgents.values()][0]
-    return null
+    if (wanted) {
+      const entry = boardAgents.get(wanted)
+      if (!entry) return null
+      entry.at = Date.now()
+      return entry.agent
+    }
+    const live = liveBoardAgents()
+    return live.length === 1 ? live[0][1].agent : null
+  }
+  const boardRefusal = req => {
+    // A request that named a session is told that session is not open, not
+    // that several are: naming one is already unambiguous.
+    if (String(req?.headers?.['x-sutra-session'] ?? '')) {
+      return { status: 404, body: { ok: false, error: 'that session is not open' } }
+    }
+    return liveBoardAgents().length > 1
+      ? { status: 409, body: { ok: false, error: 'several sessions are open; name one with the x-sutra-session header' } }
+      : { status: 400, body: { ok: false, error: 'no live agent has opened a Director turn yet' } }
   }
   // Terminal task statuses end a card's clock; a card that reached one keeps a
   // finishedAt even when its column is not the board's single completed column.
@@ -358,10 +381,14 @@ export function apply(ctx, config = {}) {
    * Move a card's heartbeat. The board answers a missing or finished card on
    * its own, so this never throws into a progress handler.
    */
-  async function heartbeatCard(cardId) {
-    if (!cardId || !kanbanAgent) return
+  async function heartbeatCard(cardId, sessionId) {
+    // The card belongs to a task, and the task belongs to a session: the
+    // heartbeat must run under that session's agent, never whichever agent
+    // happened to be handed to the plugin last.
+    const agent = sessionId ? ceoBySession.get(sessionId) ?? null : null
+    if (!cardId || !agent) return
     try {
-      const answer = await kanbanCall('kanban_heartbeat', { cardId })
+      const answer = await kanbanCall('kanban_heartbeat', { cardId }, agent)
       // A refused heartbeat means the board no longer has this card running: say
       // so once instead of reporting progress for a clock that has stopped.
       const ignored = typeof answer?.message === 'string' && /ignored/i.test(answer.message)
@@ -514,6 +541,13 @@ export function apply(ctx, config = {}) {
     company.logEvent('session/created', { sessionId, agentId: agent.id }, 'ceo')
   })
 
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (!agent) return
+    const sessionId = sessionIdOf(agent)
+    forgetBoardAgent(agent)
+    ceoBySession.delete(sessionId)
+  })
+
   // --------------------------------------------------------- worker lifecycle
 
   // Host lifecycle events name the child as `id`; older shapes used `childId`.
@@ -538,7 +572,7 @@ export function apply(ctx, config = {}) {
     // The same signal keeps the card's clock fresh: a card whose worker is
     // emitting progress is never reported as stale.
     const task = worker.taskId ? company.getTask(worker.taskId) : null
-    if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId)
+    if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
   })
 
   ctx.on('subagent/end', info => {
@@ -1779,7 +1813,10 @@ export function apply(ctx, config = {}) {
       }
       if (req.method === 'GET' && path === 'board') {
         const boardAgent = boardAgentFor(req)
-        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
+        if (!boardAgent) {
+          const refusal = boardRefusal(req)
+          return json(res, refusal.status, refusal.body)
+        }
         try {
           return json(res, 200, await directorBoard(boardAgent))
         } catch (error) {
@@ -1800,7 +1837,10 @@ export function apply(ctx, config = {}) {
         // A malformed request is answered before the session is resolved: the
         // payload is wrong whichever board it was aimed at.
         const boardAgent = boardAgentFor(req)
-        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
+        if (!boardAgent) {
+          const refusal = boardRefusal(req)
+          return json(res, refusal.status, refusal.body)
+        }
         try {
           const value = await kanban.board(true, boardAgent)
           const columns = boardColumnsOf(value)
@@ -1832,7 +1872,10 @@ export function apply(ctx, config = {}) {
         if (!cardId || !text) return json(res, 400, { ok: false, error: 'board/comment needs { cardId, text }' })
         if (text.length > 2000) return json(res, 400, { ok: false, error: 'a card comment is limited to 2000 characters' })
         const boardAgent = boardAgentFor(req)
-        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
+        if (!boardAgent) {
+          const refusal = boardRefusal(req)
+          return json(res, refusal.status, refusal.body)
+        }
         try {
           await kanbanCall('kanban_add_comment', { id: cardId, content: text }, boardAgent)
           return json(res, 200, { ok: true, board: await directorBoard(boardAgent) })
@@ -1842,7 +1885,10 @@ export function apply(ctx, config = {}) {
       }
       if (req.method === 'POST' && path === 'board/sync') {
         const boardAgent = boardAgentFor(req)
-        if (!boardAgent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
+        if (!boardAgent) {
+          const refusal = boardRefusal(req)
+          return json(res, refusal.status, refusal.body)
+        }
         try {
           // A board sync is a catch-up, not a migration: bound the batch so a
           // request can never run for an unbounded time, and say what was left.
@@ -1894,7 +1940,10 @@ export function apply(ctx, config = {}) {
         const body = await readBody(req)
         if (body.action !== 'sync') return json(res, 400, { ok: false, error: 'only action=sync is supported' })
         const agent = boardAgentFor(req)
-        if (!agent) return json(res, boardAgents.size ? 409 : 400, boardAgentRefusal())
+        if (!agent) {
+          const refusal = boardRefusal(req)
+          return json(res, refusal.status, refusal.body)
+        }
         const open = company.listTasks().filter(task => task.status !== 'COMPLETED' && task.status !== 'CANCELLED').slice(0, body.limit ?? 20)
         let synced = 0
         for (const task of open) if (await syncKanban(task, agent, 'owner')) synced += 1
