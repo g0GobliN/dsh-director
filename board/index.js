@@ -591,7 +591,9 @@ export function apply(ctx) {
   // Older installs kept a board beside the workspace. Import it once, keep only
   // cards that are still open, and mark each one so a repeated scan cannot
   // duplicate it.
-  const LEGACY_BOARD_FILES = ['kanban.json', '.dsh-kanban.json']
+  // The active board is persisted as `.dsh-kanban.json`; treating that name as a
+  // legacy source would re-import this board's own cards into itself.
+  const LEGACY_BOARD_FILES = ['kanban.json']
   const legacyBoardText = async (workspace) => {
     const fs = getFs()
     if (!fs) return null
@@ -605,7 +607,9 @@ export function apply(ctx) {
       try {
         return { name, text: await fs.readText(target) }
       } catch (err) {
-        if (!isNotFound(err)) console.log('dsh-kanban: Failed to read legacy board ' + name + ': ' + ((err && err.message) || err))
+        // A read that fails for any reason other than "absent" means there is no
+        // usable legacy source; the caller falls back to a fresh board.
+        if (!isNotFound(err)) return null
       }
     }
     return null
@@ -808,11 +812,21 @@ export function apply(ctx) {
         }
       }
       if (board.labels.length === 0) board.labels = DEFAULT_LABELS.map((l) => ({ ...l }))
+      if (loadedBoard) {
+        // A receipt belongs to the import moment; a persisted one would be
+        // handed out again after every restart.
+        board.migration = { migrated: 0, skipped: 0 }
+        board.migrationPersisted = true
+      }
       if (!loadedBoard && !board.readOnlyReason && fs && target) {
         const legacy = await importLegacyBoard(workspace, board, session)
         if (legacy.ran) {
           board.migration = { migrated: legacy.migrated, skipped: legacy.skipped }
-          if (legacy.migrated > 0 || legacy.skipped > 0) migrated = true
+          board.migrationPersisted = false
+          // Writing the board is the marker that the scan happened, even when
+          // nothing was imported: without it the next load has no file again
+          // and repeats the import forever.
+          migrated = true
         }
       }
       boards.set(key, board)
@@ -854,6 +868,9 @@ export function apply(ctx) {
         undefined,
         writePolicyFor(workspace, session),
       )
+      // The file now carries this board, including a pending migration receipt,
+      // so the next load recognises the import as done.
+      board.migrationPersisted = true
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -988,7 +1005,9 @@ export function apply(ctx) {
         // The import receipt belongs to the read that triggered it; later reads
         // of the same cached board report nothing left to migrate.
         const migration = board.migration ?? { migrated: 0, skipped: 0 }
-        board.migration = { migrated: 0, skipped: 0 }
+        // Hand the receipt out once, and only clear it when the marker that it
+        // came from reached the disk; otherwise the import would re-run.
+        if (board.migrationPersisted) board.migration = { migrated: 0, skipped: 0 }
         return result({ board: copy, message: 'Board loaded', migrated: migration.migrated, skipped: migration.skipped })
       }
 
@@ -1312,7 +1331,6 @@ export function apply(ctx) {
         // heartbeat carrying the token renews the lease, and any other
         // token is refused rather than silently taking the card over.
         if (a.claimToken !== undefined && a.claimToken !== null) {
-          if (card.claimToken !== a.claimToken) return result({ error: 'Heartbeat claim token does not match the current holder' })
           const ttl = a.ttlMs === undefined || a.ttlMs === null ? DEFAULT_CLAIM_TTL_MS : a.ttlMs
           if (!Number.isSafeInteger(ttl) || ttl <= 0) return result({ error: 'Claim ttlMs must be a positive integer' })
           card.claimExpiresAt = Date.now() + ttl

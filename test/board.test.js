@@ -5,7 +5,7 @@
  * panel shows.
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -604,4 +604,53 @@ test('a legacy board file imports only open cards and cannot duplicate them', as
   const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
   assert.equal(saved.schemaVersion, 8)
   assert.equal(saved.cards.length, 2)
+})
+
+test('an import that finds nothing still marks the board as imported', async () => {
+  const { run, workspace } = boardHarness()
+  writeFileSync(join(workspace, 'kanban.json'), JSON.stringify({
+    columns: [
+      { id: 'c1', title: 'Todo' },
+      { id: 'c2', title: 'Done' },
+    ],
+    cards: [{ id: 'k1', columnId: 'c2', title: 'Finished long ago' }],
+    activities: [],
+  }))
+
+  const first = await run('kanban_get')
+  assert.equal(first.migrated, 0, 'nothing open to import')
+  assert.equal(first.skipped, 1, 'the terminal card is counted, not imported')
+  assert.ok(existsSync(join(workspace, BOARD_FILE)), 'the board file is written as the marker')
+
+  const second = await run('kanban_get')
+  assert.equal(second.migrated, 0)
+  assert.equal(second.skipped, 0, 'a scan that already ran reports nothing left')
+  const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  assert.equal(saved.activities.filter((activity) => activity.type === 'board_migrated').length, 1, 'the scan is recorded once, not on every read')
+})
+
+test('a rejected heartbeat leaves the clock untouched', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Leased', columnId: listOf(board, 'In Progress').id })
+  const claim = await run('kanban_claim', { cardId: created.cardId, owner: 'coder', ttlMs: 60_000 })
+  assert.equal(claim.ok, true)
+  const before = cardOf((await run('kanban_get')).board, created.cardId).lastHeartbeatAt
+
+  const refused = await run('kanban_heartbeat', { cardId: created.cardId, claimToken: 'not-the-token' })
+  assert.equal(refused.ok, false)
+  assert.match(refused.message, /token/)
+  assert.equal(cardOf((await run('kanban_get')).board, created.cardId).lastHeartbeatAt, before, 'a refused heartbeat does not stamp the card')
+})
+
+test('the same owner reclaiming keeps its lease instead of rotating the token', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Twice', columnId: listOf(board, 'In Progress').id })
+  const first = await run('kanban_claim', { cardId: created.cardId, owner: 'coder', ttlMs: 60_000 })
+  const second = await run('kanban_claim', { cardId: created.cardId, owner: 'coder', ttlMs: 60_000 })
+  assert.equal(second.ok, true)
+  assert.equal(second.claimToken, first.claimToken, 'the token a live heartbeat holds stays valid')
+  const other = await run('kanban_claim', { cardId: created.cardId, owner: 'qa', ttlMs: 60_000 })
+  assert.equal(other.ok, false, 'another owner is still refused')
 })
