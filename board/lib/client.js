@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: "@alpacachen/dsh-kanban",
+  id: "sutra-orchestra-board",
   factory: function (require) {
     var module = { exports: {} }
     var exports = module.exports

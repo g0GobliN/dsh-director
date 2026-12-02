@@ -14,3 +14,14 @@ test('the bundled board admits the DSH releases it can run on', () => {
   assert.match(range, /^>=\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? <\d+\.\d+\.\d+$/, 'a bounded range, not an exact pin')
   assert.ok(range.startsWith('>=0.2.2-rc.3'), 'the floor stays the release the board was built against')
 })
+
+// The client module registry creates a package's client module by the loader
+// entry id, which is the package name. A bundle that registers itself under
+// the upstream name therefore loads, registers a factory nobody asks for, and
+// silently contributes no sidebar entry or panel.
+test('the board client registers under the package name the host composes', () => {
+  const source = readFileSync(new URL('../board/lib/client.js', import.meta.url), 'utf8')
+  const registered = source.match(/__ModuleLoader__\.load\(\{\s*id:\s*"([^"]+)"/)
+  assert.ok(registered, 'the bundle opens a loader registration')
+  assert.equal(registered[1], board.name, 'the module id equals the package name')
+})
