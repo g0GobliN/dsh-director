@@ -227,6 +227,16 @@ export function apply(ctx, config = {}) {
     const live = liveBoardAgents()
     return live.length === 1 ? live[0][1].agent : null
   }
+  // A page on another origin can reach a loopback port with a cross-origin
+  // request, and the host hands a route the raw request, not the identity
+  // behind it: the strongest check available here is that the request came
+  // from a page served by this host. A local process is not separable from the
+  // owner and is out of scope for a plugin route.
+  const LOCAL_ORIGIN = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/
+  const localRequest = req => {
+    const origin = req?.headers?.origin ?? req?.headers?.referer
+    return origin === undefined || origin === '' || LOCAL_ORIGIN.test(String(origin))
+  }
   const boardRefusal = req => {
     // A request that named a session is told that session is not open, not
     // that several are: naming one is already unambiguous.
@@ -1790,6 +1800,7 @@ export function apply(ctx, config = {}) {
 
   const route = async (req, res) => {
     try {
+      if (!localRequest(req)) return json(res, 403, { ok: false, error: 'this route answers the local host only' })
       const url = new URL(req.url ?? '/', 'http://localhost')
       const path = url.pathname.replace(API_ROUTE, '')
       if (req.method === 'GET' && (path === 'state' || path === '')) {
