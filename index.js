@@ -1752,6 +1752,77 @@ export function apply(ctx, config = {}) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
       }
+      // The board is the place work is moved by hand, so the same three
+      // actions the panel offers are available over the API: move a card,
+      // comment on it, and ask the mirror to catch up. Each answers with the
+      // board the panel will render next, so a client never guesses.
+      if (req.method === 'POST' && path === 'board/move') {
+        const body = await readBody(req)
+        const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : ''
+        const wanted = String(body.column ?? '').trim()
+        if (!cardId || !wanted) return json(res, 400, { ok: false, error: 'board/move needs { cardId, column }' })
+        try {
+          const value = await kanban.board(true)
+          const columns = boardColumnsOf(value)
+          const cards = boardCardsOf(value)
+          const meant = wanted.toLowerCase()
+          const column = columns.find(item => String(item.id) === wanted) ?? columns.find(item => String(item.title).trim().toLowerCase() === meant)
+          if (!column) {
+            return json(res, 400, { ok: false, error: `unknown column "${wanted}"`, columns: columns.map(item => item.title) })
+          }
+          // Both refusals are answered before the move: a card that is not on
+          // the board, and a column that is not on it, are request errors and
+          // must not reach the tool as guesses.
+          if (!cards.some(card => String(card.id) === cardId)) {
+            return json(res, 400, { ok: false, error: `unknown card "${cardId}"` })
+          }
+          await kanbanCall('kanban_move_card', { cardId, columnId: column.id })
+          // The card moving without its task is a half-done action: report it
+          // as a failure instead of answering 200 and leaving the record stale.
+          if (kanbanAgent) await reconcileBoard(kanbanAgent, 'board-move')
+          return json(res, 200, { ok: true, column: column.title, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      if (req.method === 'POST' && path === 'board/comment') {
+        const body = await readBody(req)
+        const cardId = typeof body.cardId === 'string' ? body.cardId.trim() : ''
+        const text = typeof body.text === 'string' ? body.text.trim() : ''
+        if (!cardId || !text) return json(res, 400, { ok: false, error: 'board/comment needs { cardId, text }' })
+        if (text.length > 2000) return json(res, 400, { ok: false, error: 'a card comment is limited to 2000 characters' })
+        try {
+          await kanbanCall('kanban_add_comment', { id: cardId, content: text })
+          return json(res, 200, { ok: true, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
+      if (req.method === 'POST' && path === 'board/sync') {
+        if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
+        try {
+          // A board sync is a catch-up, not a migration: bound the batch so a
+          // request can never run for an unbounded time, and say what was left.
+          const SYNC_BATCH = 200
+          const candidates = company.listTasks().filter(task => !['COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status))
+          const open = candidates.slice(0, SYNC_BATCH)
+          const remaining = candidates.length - open.length
+          // One broken mirror must not abandon the cards after it: the count
+          // of failures belongs in the answer, not in an exception.
+          const failed = []
+          for (const task of open) {
+            try {
+              await syncKanban(task, kanbanAgent, 'board-sync')
+            } catch (error) {
+              failed.push({ taskId: task.id, reason: String(error?.message ?? error) })
+            }
+          }
+          await reconcileBoard(kanbanAgent, 'board-sync')
+          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, remaining, board: await directorBoard() })
+        } catch (error) {
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) })
+        }
+      }
       if (req.method === 'POST' && path === 'config') {
         const body = await readBody(req)
         return json(res, 200, { ok: true, config: company.updateConfig(body.patch ?? body, 'owner') })

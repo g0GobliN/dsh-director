@@ -492,6 +492,88 @@ test('the HTTP route serves state and applies a config write', async () => {
   assert.equal(bad.status, 400)
 })
 
+test('the board write routes refuse a request they cannot act on', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const call = (method, url, body) => new Promise((resolve, reject) => {
+    const req = {
+      method,
+      url,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+      },
+    }
+    const chunks = []
+    let statusCode = 200
+    const res = {
+      setHeader() {},
+      set statusCode(value) { statusCode = value },
+      get statusCode() { return statusCode },
+      end(chunk) {
+        if (chunk !== undefined) chunks.push(Buffer.from(String(chunk)))
+        resolve({ status: statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+      },
+    }
+    Promise.resolve(route.handler(req, res)).catch(reject)
+  })
+
+  const empty = await call('POST', '/sutra-orchestra/api/board/move', { cardId: 'c1' })
+  assert.equal(empty.status, 400)
+  assert.match(empty.body.error, /needs \{ cardId, column \}/)
+
+  const long = await call('POST', '/sutra-orchestra/api/board/comment', { cardId: 'c1', text: 'x'.repeat(2001) })
+  assert.equal(long.status, 400)
+  assert.match(long.body.error, /2000 characters/)
+
+  const sync = await call('POST', '/sutra-orchestra/api/board/sync')
+  assert.equal(sync.status, 400)
+  assert.match(sync.body.error, /no live agent/)
+})
+
+test('a client can comment on a card and move it over the API', async () => {
+  const { state } = harness()
+  const kanban = toolOf(state, 'orchestra_kanban')
+  // A live turn is what hands the route its agent; the board tool is the
+  // cheapest way to stand in for one.
+  await kanban.execute({ action: 'board' }, { agent: sessionAgent('sess-api') })
+  state.kanban.columns = [{ id: 'col-review', title: 'Review', order: 2 }]
+  state.kanban.cards = [{ id: 'card-1', title: 'A card', columnId: 'col-review' }]
+  const route = state.routes[0]
+  const call = (method, url, body) => new Promise((resolve, reject) => {
+    const req = {
+      method,
+      url,
+      async *[Symbol.asyncIterator]() {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+      },
+    }
+    const chunks = []
+    let statusCode = 200
+    const res = {
+      setHeader() {},
+      set statusCode(value) { statusCode = value },
+      get statusCode() { return statusCode },
+      end(chunk) {
+        if (chunk !== undefined) chunks.push(Buffer.from(String(chunk)))
+        resolve({ status: statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+      },
+    }
+    Promise.resolve(route.handler(req, res)).catch(reject)
+  })
+
+  const comment = await call('POST', '/sutra-orchestra/api/board/comment', { cardId: 'card-1', text: 'looks good' })
+  assert.equal(comment.status, 200)
+  assert.ok(Array.isArray(comment.body.board.columns), 'the answer carries the board the panel renders next')
+
+  const moved = await call('POST', '/sutra-orchestra/api/board/move', { cardId: 'card-1', column: 'Review' })
+  assert.equal(moved.status, 200)
+  assert.equal(moved.body.column, 'Review')
+
+  const unknown = await call('POST', '/sutra-orchestra/api/board/move', { cardId: 'card-1', column: 'Nowhere' })
+  assert.equal(unknown.status, 400)
+  assert.deepEqual(unknown.body.columns, ['Review'], 'a refusal names the columns that exist')
+})
+
 test('the kanban and improve tools are registered with object schemas', () => {
   const { state } = harness()
   const names = state.tools.map(item => item.name)
