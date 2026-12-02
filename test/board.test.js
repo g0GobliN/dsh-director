@@ -223,7 +223,7 @@ test('a version 6 board migrates with empty timing fields', async () => {
     assert.equal(card[field], null, `${field} must start empty on a migrated card`)
   }
   const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
-  assert.equal(saved.schemaVersion, 7)
+  assert.equal(saved.schemaVersion, 8)
 })
 
 test('an unknown list or card answers an error instead of throwing', async () => {
@@ -464,4 +464,139 @@ test('a card moved to Cancelled or Failed stops its clock', async () => {
   const reloaded = await run('kanban_get')
   assert.equal(reloaded.ok, true)
   assert.ok(Number.isFinite(Date.parse(cardOf(reloaded.board, created.cardId).finishedAt)), 'the finish survives a reload')
+})
+
+// ---- claim leases, runtime budgets and the one-time legacy import ------------
+
+test('a claim is taken once and refused while another owner holds it live', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Claimed work', columnId: listOf(board, 'Todo').id })
+  const first = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-a', ttlMs: 60_000 })
+  assert.equal(first.ok, true)
+  assert.equal(first.card.claimOwner, 'worker-a')
+  assert.ok(typeof first.card.claimToken === 'string' && first.card.claimToken.length > 0)
+  assert.ok(first.card.claimExpiresAt > Date.now() + 55_000, 'the lease must run for about the requested ttl')
+
+  const second = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-b', ttlMs: 60_000 })
+  assert.equal(second.ok, false)
+  assert.match(second.message, /claimed by worker-a/)
+  assert.ok(second.message.includes(new Date(first.card.claimExpiresAt).toISOString()), 'the refusal names the expiry')
+
+  const read = cardOf((await run('kanban_get')).board, created.cardId)
+  assert.equal(read.claimOwner, 'worker-a', 'a refused claim leaves the holder alone')
+  assert.equal(read.claimToken, first.card.claimToken)
+})
+
+test('an expired claim is reclaimable by another owner', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Expiring lease', columnId: listOf(board, 'Todo').id })
+  const first = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-a', ttlMs: 1 })
+  assert.equal(first.ok, true)
+  await new Promise((resolve) => setTimeout(resolve, 25))
+
+  const second = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-b', ttlMs: 60_000 })
+  assert.equal(second.ok, true)
+  assert.equal(second.card.claimOwner, 'worker-b')
+  assert.notEqual(second.card.claimToken, first.card.claimToken, 'a reclaim issues a fresh token')
+  assert.ok(second.card.claimExpiresAt > first.card.claimExpiresAt, 'a reclaim moves the expiry forward')
+})
+
+test('a heartbeat carrying the claim token extends the lease', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Live lease', columnId: listOf(board, 'In Progress').id })
+  const claimed = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-a', ttlMs: 30_000 })
+  const before = claimed.card.claimExpiresAt
+
+  const beat = await run('kanban_heartbeat', { cardId: created.cardId, claimToken: claimed.card.claimToken, ttlMs: 120_000 })
+  assert.equal(beat.ok, true)
+  assert.ok(beat.card.claimExpiresAt > before + 60_000, 'the lease must move forward, not just the heartbeat')
+
+  const denied = await run('kanban_heartbeat', { cardId: created.cardId, claimToken: 'not-the-token' })
+  assert.equal(denied.ok, false)
+  assert.match(denied.message, /claim token does not match/)
+})
+
+test('a move to a terminal list clears the claim', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Finishing work', columnId: listOf(board, 'In Progress').id })
+  const claimed = await run('kanban_claim', { cardId: created.cardId, owner: 'worker-a', ttlMs: 60_000 })
+  assert.equal(claimed.ok, true)
+
+  const moved = await run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Done').id })
+  assert.equal(moved.ok, true)
+  const card = cardOf(moved.board, created.cardId)
+  assert.equal(card.claimOwner, null)
+  assert.equal(card.claimExpiresAt, null)
+  assert.equal(card.claimToken, null)
+})
+
+test('overrun is true only for a running card past its budget', async () => {
+  const { run } = boardHarness()
+  const board = (await run('kanban_get')).board
+  const created = await run('kanban_add_card', { title: 'Budgeted', columnId: listOf(board, 'In Progress').id })
+
+  const roomy = await run('kanban_update_card', { id: created.cardId, startedAt: iso(Date.now() - 58_000), maxRuntimeMs: 60_000 })
+  assert.equal(roomy.ok, true)
+  assert.equal(cardOf((await run('kanban_get')).board, created.cardId).overrun, false, 'inside the budget is not an overrun')
+
+  const late = await run('kanban_update_card', { id: created.cardId, startedAt: iso(Date.now() - 62_000), maxRuntimeMs: 60_000 })
+  assert.equal(late.ok, true)
+  const over = cardOf((await run('kanban_get')).board, created.cardId)
+  assert.equal(over.overrun, true, 'past the budget is an overrun')
+  assert.equal(over.maxRuntimeMs, 60_000)
+
+  const finished = await run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Done').id })
+  assert.equal(finished.ok, true)
+  assert.equal(cardOf(finished.board, created.cardId).overrun, false, 'a finished card cannot overrun')
+
+  const zero = await run('kanban_update_card', { id: created.cardId, maxRuntimeMs: 0 })
+  assert.equal(zero.ok, false)
+  assert.match(zero.message, /maxRuntimeMs/)
+  const fractional = await run('kanban_update_card', { id: created.cardId, maxRuntimeMs: 1.5 })
+  assert.equal(fractional.ok, false)
+})
+
+test('a legacy board file imports only open cards and cannot duplicate them', async () => {
+  const { run, workspace } = boardHarness()
+  const legacy = {
+    columns: [
+      { id: 'c1', title: 'Todo' },
+      { id: 'c2', title: 'In Progress' },
+      { id: 'c3', title: 'Done' },
+      { id: 'c4', title: 'Cancelled' },
+    ],
+    labels: [{ name: 'bug', color: '#f87171' }],
+    cards: [
+      { id: 'k1', columnId: 'c1', title: 'Open todo', comments: [{ content: 'old note', createdAt: '2026-01-01T00:00:00.000Z' }] },
+      { id: 'k2', columnId: 'c2', title: 'Open running' },
+      { id: 'k3', columnId: 'c3', title: 'Already done' },
+      { id: 'k4', columnId: 'c4', title: 'Cancelled long ago' },
+    ],
+    activities: [],
+  }
+  writeFileSync(join(workspace, 'kanban.json'), JSON.stringify(legacy))
+
+  const first = await run('kanban_get')
+  assert.equal(first.ok, true)
+  assert.equal(first.migrated, 2)
+  assert.equal(first.skipped, 2)
+  assert.deepEqual(first.board.cards.map((card) => card.title).sort(), ['Open running', 'Open todo'])
+  for (const card of first.board.cards) assert.equal(card.legacyImported, true, 'every imported card is marked')
+  const imported = cardOf(first.board, 'k1')
+  assert.equal(imported.columnId, listOf(first.board, 'Todo').id, 'a surviving lane keeps its column')
+  assert.equal(imported.comments.length, 1)
+  assert.equal(imported.comments[0].content, 'old note')
+
+  const second = await run('kanban_get')
+  assert.equal(second.migrated, 0, 'a second read has nothing left to import')
+  assert.equal(second.skipped, 0)
+  assert.equal(second.board.cards.length, 2, 'the legacy file must not duplicate cards')
+
+  const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  assert.equal(saved.schemaVersion, 8)
+  assert.equal(saved.cards.length, 2)
 })

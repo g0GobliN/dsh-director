@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { matchCardSearch } from './search.js'
 
 /**
@@ -9,16 +10,17 @@ import { matchCardSearch } from './search.js'
  * Responsibilities:
  * - Workspace isolation: boards are keyed by workspaceId, one board per workspace.
  * - Persistence: ctx.fs writes <workspace.path>/.dsh-kanban.json.
- * - Agent tools: ctx.tools.register exposes 19 kanban_* tools.
+ * - Agent tools: ctx.tools.register exposes 20 kanban_* tools.
  * - Browser API: ctx.get('connection') registers the authenticated /api/kanban route.
  *
  * Per-workspace data model (disk files include schemaVersion):
- *   schemaVersion: 7
+ *   schemaVersion: 8
  *   completedColumnId: string | null
  *   columns: [{ id, title }]
  *   labels: [{ name, color }] // name is the unique key and binds the color
  *   cards:   [{ id, columnId, title, note, label, priority, dueDate, completedAt, createdAt, createdBy,
- *               startedAt, lastHeartbeatAt, finishedAt, agentId, workerId,
+ *               startedAt, lastHeartbeatAt, finishedAt, agentId, workerId, maxRuntimeMs,
+ *               claimOwner, claimExpiresAt, claimToken, legacyImported,
  *               comments: [{ id, content, source, createdAt }] }]
  *   activities: [{ id, ts, cardId, type, source, field?, from?, to?, meta? }] // append-only log
  *
@@ -49,7 +51,7 @@ export const inject = ['tools']
 // Back up old files before following the migration chain on first access.
 // ---------------------------------------------------------------------------
 
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 export const LEGACY_VERSION = 0
 
 // Append-only activity log persisted with the board; drop oldest events above the limit.
@@ -108,6 +110,9 @@ const isCanonicalIso = (value) =>
 // timing follows those titles the same way the Director's own sync does.
 const ACTIVE_COLUMN_TITLE = 'In Progress'
 const OPEN_COLUMN_TITLE = 'Todo'
+// A claim is a short lease on a card: the holder proves ownership with its token,
+// and an unrenewed lease expires so a dead worker cannot block the card forever.
+const DEFAULT_CLAIM_TTL_MS = 60_000
 const timingInputError = (args) => {
   for (const field of TIMING_FIELDS) {
     const value = args[field]
@@ -136,6 +141,24 @@ const timingSnapshot = (card) => ({
   workerId: card.workerId ?? null,
 })
 
+// A claim is live while its holder is set and its expiry has not passed; an
+// expired claim is reclaimable and a missing one is simply free.
+const claimIsLive = (card, now) => Boolean(card) && Boolean(card.claimOwner)
+  && Number.isFinite(card.claimExpiresAt) && card.claimExpiresAt > now
+
+// A card overruns when it is meant to be running, carries a start, declares a
+// positive budget, and has been running for longer than that budget. The
+// boundary is exclusive: exactly at the budget is not yet an overrun.
+const cardOverrun = (board, card, now) => {
+  if (!isObj(card) || !card.startedAt) return false
+  const column = Array.isArray(board?.columns) ? board.columns.find((c) => c.id === card.columnId) : null
+  if (!column || String(column.title) !== ACTIVE_COLUMN_TITLE) return false
+  const budget = card.maxRuntimeMs
+  if (!Number.isSafeInteger(budget) || budget <= 0) return false
+  const started = Date.parse(card.startedAt)
+  return Number.isFinite(started) && now - started > budget
+}
+
 // Canonical v1 entity shapes: fill missing defaults without changing valid data.
 const normColumn = (c) =>
   isObj(c) ? { id: strField(c.id, ''), title: strField(c.title, 'Untitled') } : null
@@ -155,6 +178,10 @@ const normCard = (c) =>
         finishedAt: null,
         agentId: null,
         workerId: null,
+        maxRuntimeMs: null,
+        claimOwner: null,
+        claimExpiresAt: null,
+        claimToken: null,
       }
     : null
 
@@ -231,6 +258,17 @@ export const MIGRATIONS = {
     cards: Array.isArray(data.cards)
       ? data.cards.map((card) => isObj(card)
         ? { ...card, startedAt: null, lastHeartbeatAt: null, finishedAt: null, agentId: null, workerId: null }
+        : card)
+      : data.cards,
+  }),
+  7: (data) => ({
+    ...data,
+    schemaVersion: 8,
+    // v7 -> v8: add the claim lease and the runtime budget. A card that predates
+    // them has no holder, no expiry, no token and no runtime limit.
+    cards: Array.isArray(data.cards)
+      ? data.cards.map((card) => isObj(card)
+        ? { ...card, maxRuntimeMs: null, claimOwner: null, claimExpiresAt: null, claimToken: null }
         : card)
       : data.cards,
   }),
@@ -549,6 +587,149 @@ export function apply(ctx) {
 
   const isNotFound = (err) => err && (err.code === 'ENOENT' || err.code === 'FS_NOT_FOUND' || err.message === 'ENOENT')
 
+  // ---- One-time legacy board import ----
+  // Older installs kept a board beside the workspace. Import it once, keep only
+  // cards that are still open, and mark each one so a repeated scan cannot
+  // duplicate it.
+  const LEGACY_BOARD_FILES = ['kanban.json', '.dsh-kanban.json']
+  const legacyBoardText = async (workspace) => {
+    const fs = getFs()
+    if (!fs) return null
+    for (const name of LEGACY_BOARD_FILES) {
+      let target
+      try {
+        target = await fs.resolve(name, { cwd: workspace.path })
+      } catch {
+        continue
+      }
+      try {
+        return { name, text: await fs.readText(target) }
+      } catch (err) {
+        if (!isNotFound(err)) console.log('dsh-kanban: Failed to read legacy board ' + name + ': ' + ((err && err.message) || err))
+      }
+    }
+    return null
+  }
+  const legacyTerminal = (columns, completedColumnId, columnId) => {
+    const column = columns.find((c) => isObj(c) && String(c.id) === String(columnId))
+    const title = column && typeof column.title === 'string' ? column.title.trim() : ''
+    if (title && /^(done|cancelled|canceled|failed|completed)$/i.test(title)) return true
+    return completedColumnId != null && String(columnId) === String(completedColumnId)
+  }
+  const importLegacyBoard = async (workspace, board, session) => {
+    const found = await legacyBoardText(workspace)
+    if (!found) return { ran: false, migrated: 0, skipped: 0 }
+    let data
+    try {
+      data = JSON.parse(found.text)
+    } catch {
+      warn(board, 'Legacy board ' + found.name + ' is not valid JSON; nothing was imported')
+      return { ran: true, migrated: 0, skipped: 0 }
+    }
+    const root = isObj(data) ? data : {}
+    const legacyCards = Array.isArray(data) ? data : Array.isArray(root.cards) ? root.cards : []
+    const legacyColumns = Array.isArray(root.columns) ? root.columns : []
+    const legacyCompleted = typeof root.completedColumnId === 'string' ? root.completedColumnId : null
+    const now = new Date().toISOString()
+    // Labels survive the import; an existing name keeps the board colour.
+    for (const label of Array.isArray(root.labels) ? root.labels : []) {
+      const name = typeof label === 'string' ? label : isObj(label) ? label.name : null
+      if (typeof name !== 'string' || !name || findLabel(board, name)) continue
+      const color = isObj(label) && typeof label.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(label.color) ? label.color.toLowerCase() : '#94a3b8'
+      board.labels.push({ name: name.slice(0, LABEL_LIMIT), color })
+    }
+    // Keep a card in its own lane when that lane still exists; otherwise dock it
+    // in the first open column so it cannot land in a finished list.
+    const laneFor = (columnId) => {
+      const column = legacyColumns.find((c) => isObj(c) && String(c.id) === String(columnId))
+      const title = column && typeof column.title === 'string' ? column.title.trim() : ''
+      if (title) {
+        const match = board.columns.find((c) => c.title.toLowerCase() === title.toLowerCase())
+        if (match) return match
+        if (!/^(done|cancelled|canceled|failed|completed)$/i.test(title)) {
+          const created = { id: nextId('c'), title: title.slice(0, COLUMN_TITLE_LIMIT) }
+          board.columns.push(created)
+          return created
+        }
+        return null
+      }
+      return board.columns.find((c) => !isTerminalColumn(board, c)) || board.columns[0] || null
+    }
+    const commentsFor = (raw) => {
+      const list = Array.isArray(raw) ? raw : []
+      return list.map((comment) => {
+        if (typeof comment === 'string') {
+          const content = comment.trim()
+          return content ? { id: nextId('m'), content: content.slice(0, COMMENT_LIMIT), source: 'legacy', createdAt: now } : null
+        }
+        if (!isObj(comment) || typeof comment.content !== 'string' || !comment.content.trim()) return null
+        return {
+          id: nextId('m'),
+          content: comment.content.slice(0, COMMENT_LIMIT),
+          source: typeof comment.source === 'string' && comment.source ? comment.source : 'legacy',
+          createdAt: isCanonicalIso(comment.createdAt) ? comment.createdAt : now,
+        }
+      }).filter(Boolean)
+    }
+    const seen = new Set()
+    let migrated = 0
+    let skipped = 0
+    for (const raw of legacyCards) {
+      if (!isObj(raw)) { skipped += 1; continue }
+      const legacyId = typeof raw.id === 'string' && raw.id ? raw.id : null
+      const lane = laneFor(raw.columnId)
+      if (!lane || legacyTerminal(legacyColumns, legacyCompleted, raw.columnId) || raw.legacyImported === true) {
+        skipped += 1
+        continue
+      }
+      if (legacyId && (seen.has(legacyId) || board.cards.some((card) => card.legacyId === legacyId))) {
+        skipped += 1
+        continue
+      }
+      if (legacyId) seen.add(legacyId)
+      let id = legacyId && !board.cards.some((card) => card.id === legacyId) ? legacyId : nextId('k')
+      while (board.cards.some((card) => card.id === id)) id = nextId('k')
+      const title = typeof raw.title === 'string' && raw.title.trim() ? raw.title.trim().slice(0, TITLE_LIMIT) : 'Untitled card'
+      const running = lane.title === ACTIVE_COLUMN_TITLE
+      const card = {
+        id,
+        columnId: lane.id,
+        title,
+        note: typeof raw.note === 'string' ? raw.note.slice(0, NOTE_LIMIT) : '',
+        label: typeof raw.label === 'string' && raw.label && findLabel(board, raw.label) ? raw.label : null,
+        priority: normPriority(raw.priority) ?? null,
+        dueDate: isDueDate(raw.dueDate) ? raw.dueDate : null,
+        completedAt: null,
+        createdAt: isCanonicalIso(raw.createdAt) ? raw.createdAt : now,
+        createdBy: 'legacy',
+        startedAt: running ? (isCanonicalIso(raw.startedAt) ? raw.startedAt : now) : null,
+        lastHeartbeatAt: running ? (isCanonicalIso(raw.lastHeartbeatAt) ? raw.lastHeartbeatAt : now) : null,
+        finishedAt: null,
+        agentId: null,
+        workerId: null,
+        maxRuntimeMs: null,
+        claimOwner: null,
+        claimExpiresAt: null,
+        claimToken: null,
+        comments: commentsFor(raw.comments),
+        images: [],
+        legacyImported: true,
+        legacyId,
+      }
+      board.cards.push(card)
+      migrated += 1
+    }
+    for (const card of board.cards) {
+      if (card.legacyImported !== true) continue
+      bumpSeq(card.id)
+      for (const comment of card.comments) bumpSeq(comment.id)
+    }
+    if (migrated > 0 || skipped > 0) {
+      record(board, { cardId: null, type: 'board_migrated', source: 'system', meta: { file: found.name, migrated, skipped } })
+    }
+    return { ran: true, migrated, skipped }
+  }
+
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
   const boardOf = async (workspace, session) => {
     const key = workspaceKey(workspace)
@@ -565,6 +746,7 @@ export function apply(ctx) {
         cards: [],
         activities: [],
         warnings: [],
+        migration: { migrated: 0, skipped: 0 },
         readOnlyReason: null,
       }
       const fs = getFs()
@@ -626,6 +808,13 @@ export function apply(ctx) {
         }
       }
       if (board.labels.length === 0) board.labels = DEFAULT_LABELS.map((l) => ({ ...l }))
+      if (!loadedBoard && !board.readOnlyReason && fs && target) {
+        const legacy = await importLegacyBoard(workspace, board, session)
+        if (legacy.ran) {
+          board.migration = { migrated: legacy.migrated, skipped: legacy.skipped }
+          if (legacy.migrated > 0 || legacy.skipped > 0) migrated = true
+        }
+      }
       boards.set(key, board)
       if (migrated && fs && target) {
         try {
@@ -691,7 +880,9 @@ export function apply(ctx) {
   const findColumn = (b, id) => b.columns.find((c) => c.id === id)
   const findLabel = (b, name) => b.labels.find((l) => l.name === name)
 
-  const cloneBoard = (b) => ({
+  const cloneBoard = (b) => {
+    const now = Date.now()
+    return {
     completedColumnId: b.completedColumnId,
     columns: b.columns.map((c) => ({ id: c.id, title: c.title })),
     labels: b.labels.map((l) => ({ name: l.name, color: l.color })),
@@ -711,6 +902,13 @@ export function apply(ctx) {
       finishedAt: c.finishedAt ?? null,
       agentId: c.agentId ?? null,
       workerId: c.workerId ?? null,
+      maxRuntimeMs: c.maxRuntimeMs ?? null,
+      claimOwner: c.claimOwner ?? null,
+      claimExpiresAt: c.claimExpiresAt ?? null,
+      claimToken: c.claimToken ?? null,
+      legacyImported: c.legacyImported === true,
+      // The runtime budget only means something for a card that is running.
+      overrun: cardOverrun(b, c, now),
       images: c.images.map(imageRef),
       comments: Array.isArray(c.comments)
         ? c.comments.map((comment) => ({
@@ -722,7 +920,8 @@ export function apply(ctx) {
         : [],
     })),
     activities: Array.isArray(b.activities) ? b.activities.map((a) => ({ ...a })) : [],
-  })
+    }
+  }
   const summaryOfClone = (clone) => ({
     completedColumnId: clone.completedColumnId,
     columns: clone.columns.map((c) => ({
@@ -744,6 +943,12 @@ export function apply(ctx) {
       finishedAt: c.finishedAt,
       agentId: c.agentId,
       workerId: c.workerId,
+      maxRuntimeMs: c.maxRuntimeMs ?? null,
+      claimOwner: c.claimOwner ?? null,
+      claimExpiresAt: c.claimExpiresAt ?? null,
+      claimToken: c.claimToken ?? null,
+      legacyImported: c.legacyImported === true,
+      overrun: c.overrun === true,
       commentCount: c.comments.length,
       imageCount: c.images.length,
       comments: c.comments.map((comment) => ({ content: comment.content, createdAt: comment.createdAt })),
@@ -780,7 +985,11 @@ export function apply(ctx) {
         if (a.query !== undefined && (typeof a.query !== 'string' || a.query.length > 200)) return result({ error: 'Search query must be at most 200 characters' })
         const copy = cloneBoard(board)
         copy.cards = copy.cards.filter((card) => matchCardSearch(card, a.query))
-        return result({ board: copy, message: 'Board loaded' })
+        // The import receipt belongs to the read that triggered it; later reads
+        // of the same cached board report nothing left to migrate.
+        const migration = board.migration ?? { migrated: 0, skipped: 0 }
+        board.migration = { migrated: 0, skipped: 0 }
+        return result({ board: copy, message: 'Board loaded', migrated: migration.migrated, skipped: migration.skipped })
       }
 
       case '_getImage': {
@@ -846,6 +1055,10 @@ export function apply(ctx) {
           agentId: null,
           workerId: null,
           comments: [],
+          maxRuntimeMs: null,
+          claimOwner: null,
+          claimExpiresAt: null,
+          claimToken: null,
           images: [],
         }
         applyTiming(a, card)
@@ -882,6 +1095,11 @@ export function apply(ctx) {
         if (card) {
           const nextLabel = typeof a.label === 'string' ? clampText(a.label, LABEL_LIMIT, 'Label', board) : undefined
           if (nextLabel && !findLabel(board, nextLabel)) return result({ error: 'Label not found: ' + nextLabel })
+          // A runtime budget is a positive number of milliseconds, or null to clear it.
+          if (a.maxRuntimeMs !== undefined && a.maxRuntimeMs !== null
+            && (!Number.isSafeInteger(a.maxRuntimeMs) || a.maxRuntimeMs <= 0)) {
+            return result({ error: 'Card maxRuntimeMs must be a positive integer' })
+          }
           // Timing fields follow the column, not the caller: a start only belongs
           // to a working card and a finish only to a completed one, or the elapsed
           // and stale values the board route reads would describe a false state.
@@ -898,6 +1116,7 @@ export function apply(ctx) {
             label: card.label ?? null,
             priority: card.priority ?? null,
             dueDate: card.dueDate,
+            maxRuntimeMs: card.maxRuntimeMs ?? null,
             timing: timingSnapshot(card),
           }
           if (typeof a.title === 'string') card.title = clampText(a.title, TITLE_LIMIT, 'Title', board) || card.title
@@ -905,6 +1124,7 @@ export function apply(ctx) {
           if (typeof a.label === 'string') card.label = nextLabel || undefined
           if (typeof a.priority === 'string') card.priority = normPriority(a.priority)
           if (a.dueDate !== undefined) card.dueDate = a.dueDate || null
+          if (a.maxRuntimeMs !== undefined) card.maxRuntimeMs = a.maxRuntimeMs
           applyTiming(a, card)
           const after = {
             title: card.title,
@@ -912,6 +1132,7 @@ export function apply(ctx) {
             label: card.label ?? null,
             priority: card.priority ?? null,
             dueDate: card.dueDate,
+            maxRuntimeMs: card.maxRuntimeMs ?? null,
             timing: timingSnapshot(card),
           }
           if (after.title !== before.title) {
@@ -928,6 +1149,9 @@ export function apply(ctx) {
           }
           if (after.priority !== before.priority) {
             record(board, { cardId: card.id, type: 'card_priority_changed', source: actor, field: 'priority', from: before.priority, to: after.priority })
+          }
+          if (after.maxRuntimeMs !== before.maxRuntimeMs) {
+            record(board, { cardId: card.id, type: 'card_runtime_budget_changed', source: actor, field: 'maxRuntimeMs', from: before.maxRuntimeMs, to: after.maxRuntimeMs })
           }
           const changedTiming = Object.keys(after.timing).filter((field) => after.timing[field] !== before.timing[field])
           if (changedTiming.length > 0) {
@@ -999,6 +1223,12 @@ export function apply(ctx) {
           // that ends a card.
           card.finishedAt = terminal ? card.completedAt ?? at : null
         }
+        if (terminal) {
+          card.claimOwner = null
+          card.claimExpiresAt = null
+          card.claimToken = null
+          record(board, { cardId: card.id, type: 'card_claim_cleared', source: actor })
+        }
         const inCol = board.cards.filter((c) => c.columnId === target.id)
         const toIndex = typeof a.toIndex === 'number' && Number.isFinite(a.toIndex)
           ? Math.max(0, Math.min(Math.floor(a.toIndex), inCol.length))
@@ -1011,6 +1241,34 @@ export function apply(ctx) {
         }
         await save(workspace, session)
         return result({ message: 'Moved to "' + target.title + '"' })
+      }
+
+      case 'claim': {
+        const id = str(a.cardId ?? a.id, '')
+        const card = findCard(board, id)
+        if (!card) return result({ error: 'Card not found: ' + id })
+        const owner = typeof a.owner === 'string' ? a.owner.trim() : ''
+        if (!owner) return result({ error: 'Claim owner required' })
+        const ttl = a.ttlMs === undefined || a.ttlMs === null ? DEFAULT_CLAIM_TTL_MS : a.ttlMs
+        if (!Number.isSafeInteger(ttl) || ttl <= 0) return result({ error: 'Claim ttlMs must be a positive integer' })
+        if (isTerminalColumn(board, findColumn(board, card.columnId))) return result({ error: 'Card is finished; a claim is refused' })
+        const now = Date.now()
+        if (claimIsLive(card, now) && card.claimOwner !== owner) {
+          return result({
+            error: 'Card is claimed by ' + card.claimOwner + ' until ' + new Date(card.claimExpiresAt).toISOString(),
+            card: cloneBoard(board).cards.find((c) => c.id === card.id),
+          })
+        }
+        card.claimOwner = owner
+        card.claimToken = randomUUID()
+        card.claimExpiresAt = now + ttl
+        record(board, { cardId: card.id, type: 'card_claimed', source: actor, meta: { owner, expiresAt: new Date(card.claimExpiresAt).toISOString() } })
+        await save(workspace, session)
+        return result({
+          cardId: card.id,
+          card: cloneBoard(board).cards.find((c) => c.id === card.id),
+          message: 'Card claimed by ' + owner,
+        })
       }
 
       case 'heartbeat': {
@@ -1033,6 +1291,15 @@ export function apply(ctx) {
         const at = a.at === undefined || a.at === null ? new Date().toISOString() : a.at
         if (!isCanonicalIso(at)) return result({ error: 'Card lastHeartbeatAt must be an ISO timestamp' })
         card.lastHeartbeatAt = at
+        // A claim lives only as long as its holder keeps proving it: a
+        // heartbeat carrying the token renews the lease, and any other
+        // token is refused rather than silently taking the card over.
+        if (a.claimToken !== undefined && a.claimToken !== null) {
+          if (card.claimToken !== a.claimToken) return result({ error: 'Heartbeat claim token does not match the current holder' })
+          const ttl = a.ttlMs === undefined || a.ttlMs === null ? DEFAULT_CLAIM_TTL_MS : a.ttlMs
+          if (!Number.isSafeInteger(ttl) || ttl <= 0) return result({ error: 'Claim ttlMs must be a positive integer' })
+          card.claimExpiresAt = Date.now() + ttl
+        }
         await save(workspace, session)
         return result({
           cardId: card.id,
@@ -1287,9 +1554,12 @@ export function apply(ctx) {
       return {
         ok: !r.error,
         ...(r.cardId ? { cardId: r.cardId } : {}),
+        ...(isObj(r.card) ? { card: r.card } : {}),
         message: r.error || r.message || 'Done',
         board: summaryOfClone(r.board),
         warnings: Array.isArray(r.warnings) ? r.warnings : [],
+        ...(Number.isFinite(r.migrated) ? { migrated: r.migrated } : {}),
+        ...(Number.isFinite(r.skipped) ? { skipped: r.skipped } : {}),
       }
     } catch (err) {
       return {
@@ -1506,6 +1776,8 @@ export function apply(ctx) {
       board: { type: 'object' },
       cardId: { type: 'string' },
       card: { type: 'object' },
+      migrated: { type: 'number' },
+      skipped: { type: 'number' },
       warnings: { type: 'array', items: { type: 'string' } },
     },
     required: ['ok', 'message'],
@@ -1745,6 +2017,7 @@ export function apply(ctx) {
           lastHeartbeatAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp of the last worker heartbeat; null clears it.' },
           finishedAt: { oneOf: [{ type: 'string' }, { type: 'null' }], description: 'Optional ISO timestamp when the card finished; null clears it.' },
           agentId: { type: 'string', description: 'Optional Director agent id that owns the card; empty string clears it' },
+          maxRuntimeMs: { oneOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }], description: 'Runtime budget in milliseconds (optional); null clears it. A running card past its budget reports overrun.' },
           workerId: { type: 'string', description: 'Optional Director worker id that owns the card; empty string clears it' },
         },
         required: ['id'],
@@ -1785,6 +2058,23 @@ export function apply(ctx) {
       },
     },
     {
+      name: 'kanban_claim',
+      description: 'Take a short lease on a card so two workers cannot claim the same work. The returned card carries claimToken, which kanban_heartbeat must present to extend the lease. A live claim held by another owner is refused; an expired claim is reclaimed.',
+      parameters: {
+        type: 'object',
+        properties: {
+          cardId: { type: 'string', description: 'Card id' },
+          owner: { type: 'string', description: 'Name of the worker taking the claim' },
+          ttlMs: { type: 'integer', minimum: 1, description: 'Lease length in milliseconds (optional; defaults to 60000)' },
+        },
+        required: ['cardId', 'owner'],
+      },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('claim', args, exec)
+      },
+    },
+    {
       name: 'kanban_heartbeat',
       description: 'Stamp a card with a fresh heartbeat to show its worker is still alive. Use it while a card sits in In Progress and its worker keeps making progress; a card that already finished ignores the heartbeat.',
       parameters: {
@@ -1792,6 +2082,8 @@ export function apply(ctx) {
         properties: {
           cardId: { type: 'string', description: 'Card id' },
           at: { type: 'string', description: 'Optional ISO timestamp to record instead of the current time' },
+          claimToken: { type: 'string', description: 'Token from kanban_claim; when supplied the claim lease is extended' },
+          ttlMs: { type: 'integer', minimum: 1, description: 'New lease length in milliseconds when claimToken is supplied' },
         },
         required: ['cardId'],
       },
