@@ -39,11 +39,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/g0GobliN/dsh-director.git"
+    "url": "git+https://github.com/g0GobliN/sutra-orchestra.git"
   },
-  "homepage": "https://github.com/g0GobliN/dsh-director#readme",
+  "homepage": "https://github.com/g0GobliN/sutra-orchestra#readme",
   "bugs": {
-    "url": "https://github.com/g0GobliN/dsh-director/issues"
+    "url": "https://github.com/g0GobliN/sutra-orchestra/issues"
   },
   "keywords": [
     "deepseek-harness",
