@@ -1764,14 +1764,23 @@ export function apply(ctx, config = {}) {
         try {
           const value = await kanban.board(true)
           const columns = boardColumnsOf(value)
+          const cards = boardCardsOf(value)
           const meant = wanted.toLowerCase()
           const column = columns.find(item => String(item.id) === wanted) ?? columns.find(item => String(item.title).trim().toLowerCase() === meant)
           if (!column) {
             return json(res, 400, { ok: false, error: `unknown column "${wanted}"`, columns: columns.map(item => item.title) })
           }
+          // Both refusals are answered before the move: a card that is not on
+          // the board, and a column that is not on it, are request errors and
+          // must not reach the tool as guesses.
+          if (!cards.some(card => String(card.id) === cardId)) {
+            return json(res, 400, { ok: false, error: `unknown card "${cardId}"` })
+          }
           await kanbanCall('kanban_move_card', { cardId, columnId: column.id })
-          const moved = kanbanAgent ? await reconcileBoard(kanbanAgent, 'board-move').then(() => true).catch(() => false) : false
-          return json(res, 200, { ok: true, column: column.title, moved, board: await directorBoard() })
+          // The card moving without its task is a half-done action: report it
+          // as a failure instead of answering 200 and leaving the record stale.
+          if (kanbanAgent) await reconcileBoard(kanbanAgent, 'board-move')
+          return json(res, 200, { ok: true, column: column.title, board: await directorBoard() })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
@@ -1793,9 +1802,18 @@ export function apply(ctx, config = {}) {
         if (!kanbanAgent) return json(res, 400, { ok: false, error: 'no live agent has opened a Director turn yet' })
         try {
           const open = company.listTasks().filter(task => !['COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status))
-          for (const task of open) await syncKanban(task, kanbanAgent, 'board-sync')
+          // One broken mirror must not abandon the cards after it: the count
+          // of failures belongs in the answer, not in an exception.
+          const failed = []
+          for (const task of open) {
+            try {
+              await syncKanban(task, kanbanAgent, 'board-sync')
+            } catch (error) {
+              failed.push({ taskId: task.id, reason: String(error?.message ?? error) })
+            }
+          }
           await reconcileBoard(kanbanAgent, 'board-sync')
-          return json(res, 200, { ok: true, synced: open.length, board: await directorBoard() })
+          return json(res, 200, { ok: failed.length === 0, synced: open.length - failed.length, failed, board: await directorBoard() })
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) })
         }
