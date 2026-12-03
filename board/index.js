@@ -532,14 +532,13 @@ export function apply(ctx) {
 
   // ---- Persistence target resolution ----
   const BOARD_FILE = '.dsh-kanban.json'
-  // One board by default: every workspace opens the same file under the DSH
-  // home, so a list or a card is created once and is there in every folder.
-  // DSH_KANBAN_SCOPE=workspace keeps the old one-board-per-folder behaviour.
+  // Lists (Todo, In Progress, In PR, ...) are shared by every folder, while
+  // cards stay in the folder's own board file: a task belongs to the project
+  // it was written in and must not appear in another project's board.
+  const LANES_FILE = 'lanes.json'
   const globalBoardDir = () => process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
-  const globalScope = () => (process.env.DSH_KANBAN_SCOPE || 'global') !== 'workspace'
-  const storageRoot = (workspace) => (globalScope() ? globalBoardDir() : workspace.path)
-  // One key for the shared file serialises every workspace behind the same lock.
-  const workspaceKey = (workspace) => (globalScope() ? 'global' : String(workspace.id || workspace.path))
+  const storageRoot = (workspace) => workspace.path
+  const workspaceKey = (workspace) => String(workspace.id || workspace.path)
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
     const resolved =
@@ -552,14 +551,6 @@ export function apply(ctx) {
     const fs = getFs()
     if (!fs) return null
     try {
-      if (globalScope()) {
-        const target = await fs.resolve(BOARD_FILE, { cwd: globalBoardDir() })
-        // Nothing is copied here on purpose: several workspaces can open at
-        // once, and an automatic adoption would race and drop one of their
-        // boards. The shared board is created on the first write; a workspace
-        // board is migrated deliberately (see docs/TROUBLESHOOTING.md).
-        return target
-      }
       return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
     } catch (err) {
       console.log(
@@ -576,6 +567,57 @@ export function apply(ctx) {
     return target
   }
   const persistedFlag = (workspace) => fileTargets.has(workspaceKey(workspace))
+
+  // ---- Shared lists ----
+  // The lane set lives once under the DSH home so a folder that never opened
+  // this board still shows In PR and Cancelled; no card ever crosses folders.
+  const lanesTarget = async () => {
+    const fs = getFs()
+    if (!fs) return null
+    try {
+      return await fs.resolve(LANES_FILE, { cwd: globalBoardDir() })
+    } catch (err) {
+      return null
+    }
+  }
+  const laneKey = (column) => String((column && column.title) || '').trim().toLowerCase()
+  const readSharedLanes = async () => {
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target) return null
+    try {
+      const parsed = JSON.parse(await fs.readText(target))
+      const columns = parsed && Array.isArray(parsed.columns) ? parsed.columns : []
+      return columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
+    } catch (err) {
+      return null
+    }
+  }
+  const mergeSharedLanes = (board, shared) => {
+    if (!Array.isArray(shared) || !shared.length) return
+    const have = new Set(board.columns.map(laneKey))
+    for (const column of shared) {
+      if (have.has(laneKey(column))) continue
+      board.columns.push({ id: column.id && !board.columns.some((c) => c.id === column.id) ? column.id : nextId('c'), title: column.title })
+      have.add(laneKey(column))
+    }
+  }
+  const syncSharedLanes = async (workspace, session, board) => {
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target || !Array.isArray(board.columns)) return
+    try {
+      const stored = (await readSharedLanes()) || []
+      const byTitle = new Map(stored.map((c) => [laneKey(c), { id: c.id, title: c.title }]))
+      for (const column of board.columns) {
+        if (!byTitle.has(laneKey(column))) byTitle.set(laneKey(column), { id: column.id, title: column.title })
+      }
+      const columns = [...byTitle.values()]
+      await fs.writeText(target, JSON.stringify({ columns, updatedAt: new Date().toISOString() }, null, 2), undefined, undefined, writePolicyFor(workspace, session))
+    } catch (err) {
+      console.log('dsh-kanban: Shared lists not saved: ' + ((err && err.message) || err))
+    }
+  }
 
   // ---- Board reads and writes ----
 
@@ -852,6 +894,7 @@ export function apply(ctx) {
           migrated = true
         }
       }
+      mergeSharedLanes(board, await readSharedLanes())
       boards.set(key, board)
       if (migrated && fs && target) {
         try {
@@ -894,6 +937,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
+      await syncSharedLanes(workspace, session, board)
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -1006,6 +1050,15 @@ export function apply(ctx) {
     if (board.activities.length > ACTIVITY_LIMIT) {
       board.activities.splice(0, board.activities.length - ACTIVITY_LIMIT)
     }
+  }
+
+  // A heartbeat is the visible sign that someone is still working the card;
+  // one per card per minute keeps the drawer readable without losing freshness.
+  const noteHeartbeat = (board, card, actor, action) => {
+    const now = Date.now()
+    const last = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
+    if (last && Number.isFinite(Date.parse(last.ts)) && now - Date.parse(last.ts) < 60000) return
+    record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at: new Date(now).toISOString(), action } })
   }
 
   // ---- Core operations shared by agent tools and browser HTTP ----
@@ -1199,6 +1252,7 @@ export function apply(ctx) {
           if (changedTiming.length > 0) {
             record(board, { cardId: card.id, type: 'card_timing_changed', source: actor, meta: { fields: changedTiming } })
           }
+          noteHeartbeat(board, card, actor, 'update')
           await save(workspace, session)
         }
         return card
@@ -1281,6 +1335,7 @@ export function apply(ctx) {
         else board.cards.push(card)
         if (changedColumn) {
           record(board, { cardId: card.id, type: 'card_moved', source: actor, field: 'columnId', from: fromTitle, to: target.title, meta: { title: card.title } })
+        if (card.lastHeartbeatAt) noteHeartbeat(board, card, actor, 'move')
         }
         await save(workspace, session)
         return result({ message: 'Moved to "' + target.title + '"' })

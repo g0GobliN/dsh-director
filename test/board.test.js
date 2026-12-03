@@ -15,10 +15,13 @@ import { createCompany } from '../lib/core.js'
 
 // These tests exercise the workspace-scoped store; the global default is
 // covered by its own test at the end of the file.
-process.env.DSH_KANBAN_SCOPE = 'workspace'
 
 const dirs = []
+// The shared list file must never come from the developer's real DSH home.
+const sharedHome = mkdtempSync(join(tmpdir(), 'director-board-home-'))
+process.env.DSH_KANBAN_HOME = sharedHome
 after(() => {
+  rmSync(sharedHome, { recursive: true, force: true })
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
 
@@ -659,26 +662,24 @@ test('the same owner reclaiming keeps its lease instead of rotating the token', 
   assert.equal(other.ok, false, 'another owner is still refused')
 })
 
-test('the board is one file across workspaces unless the scope says otherwise', async () => {
-  const home = temp('director-board-global-')
-  process.env.DSH_KANBAN_SCOPE = 'global'
+test('lists are shared across workspaces while cards stay in their own board', async () => {
+  const home = temp('director-board-lanes-')
   process.env.DSH_KANBAN_HOME = home
   try {
     const first = boardHarness()
     const second = boardHarness()
     const board = (await first.run('kanban_get')).board
+    await first.run('kanban_add_column', { title: 'In PR' })
     const created = await first.run('kanban_add_card', {
-      title: 'Shared everywhere',
+      title: 'Only here',
       columnId: listOf(board, 'In Progress').id,
     })
     const other = (await second.run('kanban_get')).board
-    assert.ok(
-      other.cards.some(card => card.id === created.cardId),
-      'a card created in one workspace must be visible in another',
-    )
-    assert.ok(existsSync(join(home, '.dsh-kanban.json')), 'the shared board lives under the configured home')
+    assert.ok(other.columns.some(column => column.title === 'In PR'), 'a list created in one workspace is offered in another')
+    assert.ok(!other.cards.some(card => card.id === created.cardId), 'a card never crosses into another workspace')
+    assert.ok(existsSync(join(home, 'lanes.json')), 'the shared list file lives under the configured home')
+    assert.ok(!existsSync(join(home, '.dsh-kanban.json')), 'cards are not stored in the shared directory')
   } finally {
-    delete process.env.DSH_KANBAN_SCOPE
-    delete process.env.DSH_KANBAN_HOME
+    process.env.DSH_KANBAN_HOME = sharedHome
   }
 })
