@@ -1555,7 +1555,15 @@ export function apply(ctx) {
           record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
           beatId = board.activities[board.activities.length - 1]?.id ?? null
         }
-        if (!(await save(workspace, session))) {
+        // A save that throws is a refused heartbeat too: the card must go back
+        // to what the caller had rather than keep a clock the file never saw.
+        let saved = false
+        try {
+          saved = await save(workspace, session)
+        } catch {
+          saved = false
+        }
+        if (!saved) {
           if (beatId) {
             const line = board.activities.findIndex((ev) => ev && ev.id === beatId)
             if (line >= 0) board.activities.splice(line, 1)
