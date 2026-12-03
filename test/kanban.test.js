@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment, withoutMirrorBlocker } from '../lib/kanban.js'
+import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment, reviewState, withoutMirrorBlocker } from '../lib/kanban.js'
 
 test('statuses map onto the workflow columns', () => {
   assert.equal(columnTitleFor('PENDING'), 'Todo')
@@ -461,4 +461,16 @@ test('a terminal or parked card with a pull request keeps its own column', async
     assert.ok(target, `the ${column} column exists`)
     assert.equal([...state.cards.values()][0].columnId, target.id)
   }
+})
+
+test('a review card says whether work is running, waiting, done or cancelled', () => {
+  assert.equal(reviewState({ status: 'RUNNING' }), 'working')
+  assert.equal(reviewState({ status: 'REVIEW_REQUIRED' }), 'waiting for a report')
+  assert.equal(reviewState({ status: 'REVIEW_REQUIRED', report: 'DIRECTOR-VERDICT: PASS' }), 'passed, waiting for the gate')
+  assert.equal(reviewState({ status: 'REVIEW_REQUIRED', report: 'DIRECTOR-VERDICT: FAIL' }), 'failed, waiting for repair')
+  assert.equal(reviewState({ status: 'COMPLETED' }), 'done')
+  assert.equal(reviewState({ status: 'CANCELLED' }), 'cancelled')
+  const note = cardNote({ id: 't1', status: 'REVIEW_REQUIRED', report: 'DIRECTOR-VERDICT: PASS', flow: { stage: 'review', round: 2 } })
+  assert.match(note, /\*\*Review\*\*: passed, waiting for the gate/)
+  assert.match(note, /\*\*Stage\*\*: review \(round 2\)/)
 })
