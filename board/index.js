@@ -568,7 +568,14 @@ export function apply(ctx) {
         } catch {
           text = null
         }
-        if (text != null) await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace, null))
+        if (text != null) {
+          await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace, null))
+          // Two workspaces can open for the first time at once; if another one
+          // seeded the file in between, its board wins and this one is not lost
+          // (it is still readable in the workspace it came from).
+          const written = await fs.readText(target)
+          if (written !== text) console.log('dsh-kanban: global board was seeded by another workspace; keeping that one')
+        }
         return target
       }
       return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
@@ -1376,7 +1383,11 @@ export function apply(ctx) {
         card.lastHeartbeatAt = at
         if (renewing) card.claimExpiresAt = Date.now() + ttl
         // A heartbeat is the card's own log line: the drawer shows the last 20.
-        record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
+        // Rapid beats collapse into one line per minute so the log stays readable.
+        const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
+        if (!lastBeat || Date.parse(at) - Date.parse(lastBeat.ts) >= 60000) {
+          record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
+        }
         if (!(await save(workspace, session))) {
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }

@@ -1,3 +1,7 @@
 node_modules/
 *.log
 .DS_Store
+
+# Local board data
+.dsh-kanban.json
+.dsh-kanban.json.*
