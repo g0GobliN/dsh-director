@@ -12,17 +12,79 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { createCompany, writeJson } from '../lib/core.js'
 import {
+  DEFAULT_RETENTION_HOURS,
   PURGE_IDLE_AFTER_MS,
   PURGE_SWEEP_EVERY_MS,
   PURGE_TERMINAL_AFTER_MS,
+  RETENTION_HOUR_OPTIONS,
   dueForSweep,
   lastTouched,
   purgeable,
+  retentionHoursFrom,
+  terminalAfterMsFrom,
 } from '../lib/retention.js'
 
 const HOUR = 60 * 60 * 1000
 // A fixed instant: the policy must not depend on the wall clock.
 const NOW = Date.UTC(2026, 11, 1, 0, 0, 0)
+
+/**
+ * A minimal plugin host: the tool registry, the hook surfaces `apply()` needs
+ * and a recorder of the calls the plugin makes through the board bridge.
+ */
+function fakeHost() {
+  const state = { tools: [], executed: [] }
+  const ctx = {
+    tools: {
+      register(definition) {
+        state.tools.push(definition)
+        return () => {}
+      },
+      async execute({ calls }) {
+        return {
+          results: calls.map(call => {
+            let args = {}
+            try {
+              args = JSON.parse(call.arguments)
+            } catch {
+              // A malformed payload is a test bug, not a reason to crash the
+              // fake host; the caller's assertion reports the missing call.
+            }
+            state.executed.push({ name: call.name, args })
+            return {
+              callId: call.id,
+              result: { isError: false, value: { cardId: args.id }, content: [] },
+            }
+          }),
+        }
+      },
+      guard() {
+        return () => {}
+      },
+    },
+    systemPrompt: { section: () => () => {} },
+    on() {},
+    effect(fn) {
+      fn()
+    },
+    webServer: { register: () => () => {} },
+    subagents: { rootOf: agent => agent, async startActivation() { throw new Error('not used') } },
+  }
+  return { state, ctx }
+}
+
+function seededHome() {
+  const home = mkdtempSync(join(tmpdir(), 'director-retention-'))
+  const workspace = mkdtempSync(join(tmpdir(), 'director-retention-ws-'))
+  homes.push(home, workspace)
+  mkdirSync(join(home, 'agents'), { recursive: true })
+  // Pin the seeded agents to a temporary workspace so the goal recorder never
+  // appends to the checkout.
+  for (const agent of createCompany({ home }).listAgents()) {
+    writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
+  }
+  return home
+}
 
 const homes = []
 after(() => {

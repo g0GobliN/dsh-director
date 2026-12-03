@@ -37,8 +37,7 @@ const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Can
 
 // ---- the board plugin, against a real directory ----------------------------
 
-function boardHarness() {
-  const workspace = temp('director-board-ws-')
+function boardHarness(workspace = temp('director-board-ws-')) {
   const tools = new Map()
   const fsApi = {
     async resolve(path, options = {}) {
@@ -682,4 +681,30 @@ test('lists are shared across workspaces while cards stay in their own board', a
   } finally {
     process.env.DSH_KANBAN_HOME = sharedHome
   }
+})
+
+test('finished cards older than the retention window are swept', async () => {
+  const workspace = temp('director-board-retention-')
+  const first = boardHarness(workspace)
+  const board = (await first.run('kanban_get')).board
+  const created = await first.run('kanban_add_card', { title: 'Old work', columnId: listOf(board, 'In Progress').id })
+  await first.run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Done').id })
+  const file = join(workspace, BOARD_FILE)
+  const raw = JSON.parse(readFileSync(file, 'utf8'))
+  const stamp = iso(Date.now() - 50 * 60 * 60 * 1000)
+  raw.cards[0].completedAt = stamp
+  raw.cards[0].createdAt = stamp
+  writeFileSync(file, JSON.stringify(raw))
+  const second = boardHarness(workspace)
+  const after = (await second.run('kanban_get')).board
+  assert.equal(after.retentionHours, 48, 'the default window is two days')
+  assert.ok(!after.cards.some(card => card.id === created.cardId), 'a Done card older than 48h is gone')
+})
+
+test('the owner can change how long finished cards are kept', async () => {
+  const harness = boardHarness()
+  const changed = await harness.run('kanban_set_retention', { hours: 96 })
+  assert.equal(changed.board.retentionHours, 96, 'the window is reported back')
+  const refused = await harness.run('kanban_set_retention', { hours: 5.5 })
+  assert.match(refused.message, /whole number of hours/, 'a fractional window is refused')
 })

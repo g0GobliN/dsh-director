@@ -30,7 +30,7 @@ import { defaultPlan } from './lib/plan.js'
 import { describe, latest } from './lib/transitions.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
-import { dueForSweep, purgeable } from './lib/retention.js'
+import { dueForSweep, purgeable, retentionHoursFrom, terminalAfterMsFrom } from './lib/retention.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -433,7 +433,9 @@ export function apply(ctx, config = {}) {
     }
     const { purge } = purgeable(company.listTasks(), {
       now,
-      terminalAfterMs: policy.terminalAfterMs,
+      // The owner picks the terminal window in whole hours (issue #76); the
+      // built-in 48h constant stays the fallback any other caller relies on.
+      terminalAfterMs: terminalAfterMsFrom(company.config),
       staleAfterMs: policy.staleAfterMs,
     })
     const purged = []
@@ -1527,6 +1529,20 @@ export function apply(ctx, config = {}) {
     },
   }))
 
+  /**
+   * The company settings as the owner should read them: the stored shape plus
+   * the effective `retentionHours`, with `retention.terminalAfterMs` reporting
+   * the window the sweep actually uses so the two can never disagree.
+   */
+  function configView(config = company.config) {
+    const hours = retentionHoursFrom(config)
+    return {
+      ...config,
+      retentionHours: hours,
+      retention: { ...config.retention, terminalAfterMs: terminalAfterMsFrom(config) },
+    }
+  }
+
   disposers.push(tool({
     name: 'director_config',
     description: 'Read or change company settings: worker limit, queue policy, merge policy, free-only mode, subagent provider, timeouts, GitHub and reviewer policy, approvals. Changes persist and apply immediately.',
@@ -1544,8 +1560,17 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     async execute(args) {
-      if (args.action === 'get') return company.config
-      return { config: company.updateConfig(args.patch ?? {}, 'ceo'), slots: company.availableSlots() }
+      if (args.action === 'get') return configView()
+      const patch = { ...(args.patch ?? {}) }
+      // `retentionHours` is the owner-facing name and the retention block is
+      // where the config merge persists it. An unsupported value falls back to
+      // the default here too, so a set never stores a window the sweep would
+      // silently reject.
+      if (Object.hasOwn(patch, 'retentionHours')) {
+        patch.retention = { ...(patch.retention ?? {}), hours: retentionHoursFrom({ retentionHours: patch.retentionHours }) }
+        delete patch.retentionHours
+      }
+      return { config: configView(company.updateConfig(patch, 'ceo')), slots: company.availableSlots() }
     },
   }))
 

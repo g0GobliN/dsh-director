@@ -816,6 +816,7 @@ export function apply(ctx) {
         activities: [],
         warnings: [],
         migration: { migrated: 0, skipped: 0 },
+        settings: { retentionHours: 48 },
         readOnlyReason: null,
       }
       const fs = getFs()
@@ -1004,6 +1005,7 @@ export function apply(ctx) {
         : [],
     })),
     activities: Array.isArray(b.activities) ? b.activities.map((a) => ({ ...a })) : [],
+    retentionHours: normRetention(b.settings && b.settings.retentionHours),
     }
   }
   const summaryOfClone = (clone, at = Date.now()) => ({
@@ -1014,6 +1016,7 @@ export function apply(ctx) {
       count: clone.cards.filter((k) => k.columnId === c.id).length,
     })),
     labels: clone.labels.map((l) => ({ name: l.name, color: l.color })),
+    retentionHours: normRetention(clone.retentionHours),
     cards: clone.cards.map((c) => ({
       id: c.id,
       columnId: c.columnId,
@@ -1061,6 +1064,34 @@ export function apply(ctx) {
     record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at: new Date(now).toISOString(), action } })
   }
 
+  // Finished cards are the ones that pile up; the owner chooses how long they
+  // stay. A card in a terminal lane is dropped once it is older than the
+  // configured window, and a card that cannot be dated is always kept.
+  const RETENTION_DEFAULT_HOURS = 48
+  const TERMINAL_LANE = /^(done|completed|cancelled|canceled|failed|blocked)$/i
+  const normRetention = (value) => (Number.isInteger(value) && value >= 1 && value <= 24 * 30 ? value : RETENTION_DEFAULT_HOURS)
+  const cardAgeMs = (card) => {
+    for (const stamp of [card.completedAt, card.finishedAt, card.updatedAt, card.createdAt]) {
+      const at = Date.parse(stamp || '')
+      if (Number.isFinite(at)) return at
+    }
+    return null
+  }
+  const sweepRetention = (board) => {
+    const hours = normRetention(board.settings && board.settings.retentionHours)
+    const cutoff = Date.now() - hours * 60 * 60 * 1000
+    const before = board.cards.length
+    board.cards = board.cards.filter((card) => {
+      const lane = board.columns.find((column) => column.id === card.columnId)
+      if (!lane || !TERMINAL_LANE.test(lane.title)) return true
+      const age = cardAgeMs(card)
+      return age === null || age > cutoff
+    })
+    const removed = before - board.cards.length
+    if (removed > 0) record(board, { cardId: null, type: 'board_retention', source: 'system', meta: { removed, hours } })
+    return removed
+  }
+
   // ---- Core operations shared by agent tools and browser HTTP ----
   const READ_METHODS = new Set(['get', 'getCard', '_getImage'])
   const dispatchUnlocked = async (workspace, method, args, source, session) => {
@@ -1075,6 +1106,7 @@ export function apply(ctx) {
 
     switch (method) {
       case 'get': {
+        sweepRetention(board)
         if (a.query !== undefined && (typeof a.query !== 'string' || a.query.length > 200)) return result({ error: 'Search query must be at most 200 characters' })
         const copy = cloneBoard(board)
         copy.cards = copy.cards.filter((card) => matchCardSearch(card, a.query))
@@ -1436,6 +1468,16 @@ export function apply(ctx) {
           card: cloneBoard(board).cards.find((c) => c.id === card.id),
           message: 'Heartbeat recorded',
         })
+      }
+
+      case 'setRetention': {
+        const hours = a.hours
+        if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 30) {
+          return result({ error: 'Retention must be a whole number of hours between 1 and 720' })
+        }
+        board.settings = { ...(board.settings || {}), retentionHours: hours }
+        await save(workspace, session)
+        return result({ message: 'Finished cards are now kept for ' + hours + ' hours' })
       }
 
       case 'addColumn': {
@@ -2266,6 +2308,19 @@ export function apply(ctx) {
       output: output(renderBoard),
       async execute(args, exec) {
         return runTool('setCompletedColumn', args, exec)
+      },
+    },
+    {
+      name: 'kanban_set_retention',
+      description: 'Choose how long finished cards (Done, Cancelled, Failed, Blocked lists) stay on the board before the next read sweeps them away. Whole hours from 1 to 720; the default is 48. The value travels with the board file, so every folder follows the same window.',
+      parameters: {
+        type: 'object',
+        properties: { hours: { type: 'number', description: 'Whole hours finished cards are kept, e.g. 24, 48, 72 or 96' } },
+        required: ['hours'],
+      },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('setRetention', args, exec)
       },
     },
     {
