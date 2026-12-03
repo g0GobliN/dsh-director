@@ -19,13 +19,9 @@ test('an in-progress card renders the heartbeat dot and its running time', () =>
   assert.ok(bundle.includes('(e.startedAt&&!a)'), 'only a card that is running shows the clock')
 })
 
-test('the card form lists started, heartbeat and finished', () => {
-  assert.ok(bundle.includes('"kanban-timing"'), 'the form renders the timing block')
-  assert.ok(bundle.includes('v("fieldTiming")'), 'the block has a label')
-  assert.ok(bundle.includes('v("fieldStarted")'), 'started time is shown')
-  assert.ok(bundle.includes('v("fieldHeartbeat")'), 'last heartbeat is shown')
-  assert.ok(bundle.includes('v("fieldFinished")'), 'finished time is shown')
-  assert.ok(bundle.includes('v("fieldClaimedBy")'), 'the claim holder is shown when present')
+test('the card form leaves the clock to the card badge and the heartbeat tab', () => {
+  assert.ok(!bundle.includes('v("fieldTiming")'), 'the drawer no longer repeats the timing block')
+  assert.ok(!bundle.includes('"kanban-timing"'), 'the drawer has no second timing layout')
 })
 
 test('both locales define the timing labels', () => {
@@ -44,10 +40,10 @@ test('the live clock ticks slowly and forgets detached nodes', () => {
   assert.ok(bundle.includes('age < 120000') && bundle.includes('age < 600000'), 'fresh, late and stale heartbeats are distinguishable')
 })
 
-test('the dock exposes heartbeats as their own tab, not only on the card', () => {
+test('each card drawer has its own heartbeat tab beside its activity', () => {
   const source = readFileSync(new URL('../board/lib/client.js', import.meta.url), 'utf8')
-  assert.match(source, /function HB\(\{workspaceId:e,api:t\}\)/, 'a dedicated heartbeat view exists')
-  assert.match(source, /aria-pressed":l==="heartbeat"/, 'the dock tab switches on the heartbeat mode')
-  assert.match(source, /className:"kanban-heartbeat-feed"/, 'the view renders its own feed container')
-  assert.match(source, /slice\(-20\)/, 'the feed shows the most recent 20 activities')
+  assert.match(source, /aria-pressed":soTab==="heartbeat"/, 'the drawer tab switches on the heartbeat mode')
+  assert.match(source, /soTab==="activity"\?\(0,le\.jsx\)\("div",\{className:"kanban-activity-scroll"/, 'the same box renders activity first')
+  assert.match(source, /\.filter\(te=>te\.type==="heartbeat"\)\.slice\(-20\)/, 'the heartbeat tab shows that card\'s most recent 20 events')
+  assert.doesNotMatch(source, /function HB\(\{workspaceId/, 'heartbeats are not a board-wide dock tab')
 })

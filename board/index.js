@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { matchCardSearch } from './search.js'
@@ -553,14 +552,23 @@ export function apply(ctx) {
     if (!fs) return null
     try {
       if (globalScope()) {
-        mkdirSync(GLOBAL_BOARD_DIR, { recursive: true })
-        const target = join(GLOBAL_BOARD_DIR, BOARD_FILE)
+        const target = await fs.resolve(BOARD_FILE, { cwd: GLOBAL_BOARD_DIR })
+        try {
+          await fs.readText(target)
+          return target
+        } catch (err) {
+          if (!isNotFound(err)) throw err
+        }
         // First global use adopts the board this workspace already had, so the
         // switch never starts the user from an empty board.
-        if (!existsSync(target)) {
-          const seeded = join(workspace.path, BOARD_FILE)
-          if (existsSync(seeded)) copyFileSync(seeded, target)
+        let text = null
+        try {
+          const seeded = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+          text = await fs.readText(seeded)
+        } catch {
+          text = null
         }
+        if (text != null) await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace, null))
         return target
       }
       return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
@@ -1367,6 +1375,8 @@ export function apply(ctx) {
         }
         card.lastHeartbeatAt = at
         if (renewing) card.claimExpiresAt = Date.now() + ttl
+        // A heartbeat is the card's own log line: the drawer shows the last 20.
+        record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
         if (!(await save(workspace, session))) {
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
@@ -1784,10 +1794,14 @@ export function apply(ctx) {
       let pendingUpgrade = 0
       let unsupported = 0
       let ok = 0
+      const seenTargets = new Set()
       for (const workspace of workspaces) {
         const key = workspaceKey(workspace)
         try {
           const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
+          // Global scope maps every workspace to one file: read it once.
+          if (seenTargets.has(String(target))) continue
+          seenTargets.add(String(target))
           const text = await fs.readText(target)
           found++
           const parsed = parseBoardText(text)
