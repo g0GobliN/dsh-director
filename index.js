@@ -10,7 +10,7 @@ import { createCompany } from './lib/core.js'
 import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
-import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
+import { createKanbanBridge, parseBoard, summarizeBoard, withoutMirrorBlocker } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
@@ -1634,12 +1634,13 @@ export function apply(ctx, config = {}) {
 
   disposers.push(tool({
     name: 'director_kanban',
-    description: 'Work with the workspace kanban board: read the board, create the Director columns, or mirror tasks onto it. Every task Director starts is mirrored automatically unless kanban.enabled is false.',
+    description: 'Work with the workspace kanban board: read the board, create the Director columns, mirror tasks onto it, get a compact summary for agents, or move one card. `summary` returns counts and short card lines without notes; `move` moves a task card to its status column in one call. Every task Director starts is mirrored automatically unless kanban.enabled is false.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['board', 'columns', 'sync'] },
-        taskId: { type: 'string', description: 'Mirror one task; omit to mirror every open task.' },
+        action: { type: 'string', enum: ['board', 'columns', 'sync', 'summary', 'move'] },
+        taskId: { type: 'string', description: 'Mirror one task, or the task whose card to move; omit to mirror every open task.' },
+        status: { type: 'string', enum: ['PENDING', 'QUEUED', 'ASSIGNED', 'RUNNING', 'BLOCKED', 'REVIEW_REQUIRED', 'PR_OPEN', 'COMPLETED', 'CANCELLED', 'FAILED'], description: 'The canonical task status whose column receives the card (action move).' },
         limit: { type: 'number', description: 'Maximum tasks to mirror when taskId is omitted (default 20).' },
       },
       required: ['action'],
@@ -1653,6 +1654,14 @@ export function apply(ctx, config = {}) {
       kanbanAgent = exec?.agent ?? kanbanAgent
       rememberBoardAgent(kanbanAgent)
       if (!kanbanAgent) throw new Error('director_kanban requires a live agent context')
+      if (args.action === 'summary') {
+        return summarizeBoard(await kanban.board(true, kanbanAgent), { tasks: company.listTasks() })
+      }
+      if (args.action === 'move') {
+        const task = company.getTask(args.taskId)
+        if (!task) throw new Error(`unknown task "${args.taskId}"`)
+        return kanban.moveTaskCard(task, args.status, kanbanAgent)
+      }
       if (args.action === 'columns') {
         const ids = await kanban.ensureColumns(true, kanbanAgent)
         return { columns: [...ids].map(([title, id]) => ({ title, id })) }

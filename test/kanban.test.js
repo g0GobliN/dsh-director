@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment, reviewState, withoutMirrorBlocker } from '../lib/kanban.js'
+import { COLUMNS, cardIdOf, cardNote, columnIdOf, columnTitleFor, createKanbanBridge, parseBoard, reportComment, reviewState, summarizeBoard, withoutMirrorBlocker } from '../lib/kanban.js'
 
 test('statuses map onto the workflow columns', () => {
   assert.equal(columnTitleFor('PENDING'), 'Todo')
@@ -502,4 +502,70 @@ test('a duplicated list is not created again, and the copy holding cards wins', 
   // The card joined the list that already held the cancelled card.
   assert.equal(state.cards.get(link.cardId).columnId, 'c9')
   assert.ok(!state.columns.some(column => column.id === 'c10'))
+})
+
+function fullBoard(extra = {}) {
+  return COLUMNS.map((column, index) => ({ id: `col-${index}`, title: column.title }))
+}
+
+test('a summary gives the orchestra counts and short cards, never the notes', async () => {
+  const longTitle = 'T'.repeat(120)
+  const startedAt = new Date(Date.now() - 90 * 60_000).toISOString()
+  const { call } = fakeBoard({
+    columns: fullBoard(),
+    cards: [
+      { id: 'card-1', title: longTitle, columnId: 'col-1', note: `**Director task** \`t1\`\n\nan expensive description` },
+      { id: 'card-2', title: 'Unbound card', columnId: 'col-0' },
+    ],
+  })
+  const summary = summarizeBoard(await call('kanban_get', {}), {
+    tasks: [{ id: 't1', subject: longTitle, status: 'RUNNING', assignee: 'coder', startedAt }],
+    now: Date.now(),
+  })
+  const inProgress = summary.columns.find(column => column.title === 'In Progress')
+  assert.equal(inProgress.count, 1)
+  const card = inProgress.cards[0]
+  assert.equal(card.id, 'card-1')
+  assert.equal(card.title.length, 80, 'titles are cut at 80 characters')
+  assert.equal(card.taskId, 't1')
+  assert.equal(card.status, 'RUNNING')
+  assert.equal(card.reviewState, 'working')
+  assert.equal(card.assignee, 'coder')
+  assert.ok(card.elapsedMs >= 90 * 60_000, 'elapsed covers the running time')
+  assert.equal(card.stale, true)
+  assert.ok(!('note' in card), 'the note never travels')
+  assert.ok(!JSON.stringify(summary).includes('expensive description'))
+  assert.equal(summary.columns.find(column => column.title === 'Todo').count, 1)
+  assert.deepEqual(summary.totals, { columns: COLUMNS.length, cards: 2, stale: 1 })
+})
+
+test('one move call puts the task card in its status column', async () => {
+  const { call, calls, state } = fakeBoard({
+    columns: fullBoard(),
+    cards: [{ id: 'card-1', title: 'Fix it', columnId: 'col-0', note: '**Director task** `t1`' }],
+  })
+  const bridge = createKanbanBridge({ call })
+  const result = await bridge.moveTaskCard({
+    id: 't1', subject: 'Fix it', status: 'QUEUED', assignee: 'coder', kanbanCardId: 'card-1',
+    startedAt: new Date().toISOString(),
+  }, 'RUNNING')
+  assert.equal(result.moved, true)
+  assert.equal(result.column, 'In Progress')
+  assert.equal(result.card.id, 'card-1')
+  assert.equal(result.card.taskId, 't1')
+  assert.equal(result.card.status, 'RUNNING')
+  assert.equal(result.card.reviewState, 'working')
+  assert.equal(state.cards.get('card-1').columnId, 'col-1')
+  assert.equal(calls.filter(([name]) => name === 'kanban_move_card').length, 1)
+})
+
+test('a refused move names the reason and never reaches the board', async () => {
+  const { call, calls } = fakeBoard({ columns: fullBoard() })
+  const bridge = createKanbanBridge({ call })
+  await assert.rejects(() => bridge.moveTaskCard(null, 'RUNNING'), /known task/)
+  await assert.rejects(
+    () => bridge.moveTaskCard({ id: 't1', kanbanCardId: 'card-1' }, 'NONSENSE'),
+    /unknown task status "NONSENSE"/,
+  )
+  assert.equal(calls.length, 0, 'nothing was read, moved or created')
 })
