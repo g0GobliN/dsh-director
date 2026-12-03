@@ -49,3 +49,21 @@ test('each card drawer has its own heartbeat tab beside its activity', () => {
   assert.match(source, /"kanban-heartbeat-list"/, 'the events render as a list, not as a bare label')
   assert.doesNotMatch(source, /function HB\(\{workspaceId/, 'heartbeats are not a board-wide dock tab')
 })
+
+test('the board collapses to a rail and remembers the choice', () => {
+  assert.ok(bundle.includes('is-collapsed'), 'the collapsed board carries a class, not a second layout')
+  assert.ok(bundle.includes('.kanban-board.is-collapsed .kanban-column'), 'the class actually narrows the columns')
+  assert.ok(bundle.includes('sutra-orchestra.board.collapsed'), 'the rail choice has one storage key')
+  assert.match(bundle, /localStorage\.setItem\("sutra-orchestra\.board\.collapsed"/, 'toggling writes the choice')
+  assert.match(bundle, /localStorage\.getItem\("sutra-orchestra\.board\.collapsed"\)==="1"/, 'mounting restores the choice')
+  assert.ok(bundle.includes('"aria-label":Zc?"Expand board":"Collapse board"'), 'one button names both states')
+  assert.ok(bundle.includes('"aria-pressed":Zc'), 'the toggle reports whether the rail is on')
+})
+
+test('the list dialog keeps finished cards for the chosen window', () => {
+  assert.ok(bundle.includes('"Keep finished cards"'), 'the select has a label')
+  assert.ok(bundle.includes('24h keeps the board lean.'), 'one muted line says what the window means')
+  assert.ok(bundle.includes('[24,48,72,96]'), 'the four windows are offered once')
+  assert.match(bundle, /retentionHours:o\.retentionHours/, 'the select reads the board payload field')
+  assert.match(bundle, /U\("setRetention",\{hours:N\}\)/, 'it dispatches the existing board action by name')
+})
