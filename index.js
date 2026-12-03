@@ -594,13 +594,21 @@ export function apply(ctx, config = {}) {
   // instead of a card that went quiet. Sixty seconds is slow enough to cost
   // nothing and fast enough that a card never reads as stale.
   const livenessTick = setInterval(() => {
+    // A card that is no longer running must not keep a slot, whatever the
+    // worker registry says: finish, cancel and requeue all release here.
+    company.releaseClosedWorkers()
     for (const worker of company.workers.active) {
       if (!worker?.taskId) continue
+      // A registry restored from disk describes children of an earlier host
+      // process; only a real progress event may revive one (see Company.init).
+      if (worker.adopted) continue
       company.heartbeat(worker.id)
       company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
       const task = company.getTask(worker.taskId)
       if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
     }
+    // Children that died without an end event are reclaimed by their heartbeat.
+    company.reconcileWorkers()
   }, 60 * 1000)
   livenessTick.unref?.()
   const stopTicker = () => clearInterval(livenessTick)
