@@ -554,28 +554,10 @@ export function apply(ctx) {
     try {
       if (globalScope()) {
         const target = await fs.resolve(BOARD_FILE, { cwd: globalBoardDir() })
-        try {
-          await fs.readText(target)
-          return target
-        } catch (err) {
-          if (!isNotFound(err)) throw err
-        }
-        // First global use adopts the board this workspace already had, so the
-        // switch never starts the user from an empty board.
-        let text = null
-        try {
-          const seeded = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
-          text = await fs.readText(seeded)
-        } catch {
-          text = null
-        }
-        if (text != null) {
-          await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace, null))
-          // Two workspaces can open for the first time at once; if another one
-          // seeded the file in between, its board wins and this one is not lost
-          // (it is still readable in the workspace it came from).
-          await fs.readText(target)
-        }
+        // Nothing is copied here on purpose: several workspaces can open at
+        // once, and an automatic adoption would race and drop one of their
+        // boards. The shared board is created on the first write; a workspace
+        // board is migrated deliberately (see docs/TROUBLESHOOTING.md).
         return target
       }
       return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
@@ -1385,13 +1367,13 @@ export function apply(ctx) {
         // A heartbeat is the card's own log line: the drawer shows the last 20.
         // Rapid beats collapse into one line per minute so the log stays readable.
         const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-        const beatNow = !lastBeat || Date.parse(at) - Date.parse(lastBeat.ts) >= 60000
+        const beatNow = !lastBeat || Date.parse(at) - Date.parse(lastBeat.meta?.at ?? lastBeat.ts) >= 60000
         const beatMark = beatNow ? board.activities.length : -1
         if (beatNow) {
           record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
         }
         if (!(await save(workspace, session))) {
-          if (beatMark >= 0) board.activities.splice(beatMark)
+          if (beatMark >= 0) board.activities.length = beatMark
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
         return result({
