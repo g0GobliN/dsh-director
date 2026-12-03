@@ -559,6 +559,7 @@ export function apply(ctx) {
       return null
     }
   }
+
   const targetOf = async (workspace) => {
     const key = workspaceKey(workspace)
     if (fileTargets.has(key)) return fileTargets.get(key)
@@ -586,9 +587,11 @@ export function apply(ctx) {
     const target = await lanesTarget()
     if (!fs || !target) return null
     try {
-      const parsed = JSON.parse(await fs.readText(target))
-      const columns = parsed && Array.isArray(parsed.columns) ? parsed.columns : []
-      return columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
+      const text = await fs.readText(target)
+      if (typeof text !== 'string' || !text.trim()) return null
+      const parsed = JSON.parse(text)
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.columns)) return null
+      return parsed.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
     } catch (err) {
       return null
     }
@@ -602,7 +605,7 @@ export function apply(ctx) {
       have.add(laneKey(column))
     }
   }
-  const syncSharedLanes = async (workspace, session, board) => {
+  const syncSharedLanes = async (session, board) => {
     const fs = getFs()
     const target = await lanesTarget()
     if (!fs || !target || !Array.isArray(board.columns)) return
@@ -613,9 +616,17 @@ export function apply(ctx) {
         if (!byTitle.has(laneKey(column))) byTitle.set(laneKey(column), { id: column.id, title: column.title })
       }
       const columns = [...byTitle.values()]
-      await fs.writeText(target, JSON.stringify({ columns, updatedAt: new Date().toISOString() }, null, 2), undefined, undefined, writePolicyFor(workspace, session))
-    } catch (err) {
-      console.log('dsh-kanban: Shared lists not saved: ' + ((err && err.message) || err))
+      await fs.writeText(
+        target,
+        JSON.stringify({ columns, updatedAt: new Date().toISOString() }, null, 2),
+        undefined,
+        undefined,
+        // lanes.json sits in the shared root, so its write policy must be
+        // resolved against that root, not against the folder being saved.
+        writePolicyFor({ id: 'shared-lists', path: globalBoardDir() }, session),
+      )
+    } catch {
+      // A shared-list write is best-effort: the board save must not fail with it.
     }
   }
 
@@ -665,7 +676,7 @@ export function apply(ctx) {
     for (const name of LEGACY_BOARD_FILES) {
       let target
       try {
-        target = await fs.resolve(name, { cwd: storageRoot(workspace) })
+        target = await fs.resolve(name, { cwd: workspace.path })
       } catch {
         continue
       }
@@ -835,6 +846,11 @@ export function apply(ctx) {
             board.labels = parsed.data.labels
             board.cards = parsed.data.cards
             board.activities = parsed.data.activities
+            // Retention is read from one normalized place, so a file written
+            // before the setting existed and a live setRetention agree.
+            board.settings = {
+              retentionHours: normRetention(parsed.data.settings && parsed.data.settings.retentionHours),
+            }
             migrated = parsed.migrated
             if (parsed.migrated) {
               const backup = await backupFile(workspace, 'bak-v' + parsed.fromVersion, session)
@@ -920,6 +936,9 @@ export function apply(ctx) {
     const key = workspaceKey(workspace)
     const board = boards.get(key)
     if (!fs || !target || !board) return false
+    // A write is the only place retention reaches disk: a read filters its own
+    // returned clone but must never drop another caller's cards.
+    sweepRetention(board)
     try {
       await fs.writeText(
         target,
@@ -930,6 +949,7 @@ export function apply(ctx) {
           labels: board.labels,
           cards: board.cards,
           activities: Array.isArray(board.activities) ? board.activities : [],
+          settings: { retentionHours: retentionHoursOf(board) },
         }),
         undefined,
         undefined,
@@ -938,7 +958,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
-      await syncSharedLanes(workspace, session, board)
+      await syncSharedLanes(session, board)
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -1005,7 +1025,8 @@ export function apply(ctx) {
         : [],
     })),
     activities: Array.isArray(b.activities) ? b.activities.map((a) => ({ ...a })) : [],
-    retentionHours: normRetention(b.settings && b.settings.retentionHours),
+    settings: { retentionHours: retentionHoursOf(b) },
+    retentionHours: retentionHoursOf(b),
     }
   }
   const summaryOfClone = (clone, at = Date.now()) => ({
@@ -1060,7 +1081,10 @@ export function apply(ctx) {
   const noteHeartbeat = (board, card, actor, action) => {
     const now = Date.now()
     const last = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-    if (last && Number.isFinite(Date.parse(last.ts)) && now - Date.parse(last.ts) < 60000) return
+    // The heartbeat path writes the event time into meta.at; the dedupe window
+    // must read the same field or every move would log a fresh line.
+    const lastAt = last ? Date.parse(last.meta?.at ?? last.ts) : NaN
+    if (Number.isFinite(lastAt) && now - lastAt < 60000) return
     record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at: new Date(now).toISOString(), action } })
   }
 
@@ -1070,6 +1094,10 @@ export function apply(ctx) {
   const RETENTION_DEFAULT_HOURS = 48
   const TERMINAL_LANE = /^(done|completed|cancelled|canceled|failed|blocked)$/i
   const normRetention = (value) => (Number.isInteger(value) && value >= 1 && value <= 24 * 30 ? value : RETENTION_DEFAULT_HOURS)
+  // settings is the stored field; retentionHours is the clone's flat copy. Read
+  // either, so a loaded board, a clone and a default all agree.
+  const retentionHoursOf = (board) =>
+    normRetention(board ? (board.settings ? board.settings.retentionHours : board.retentionHours) : RETENTION_DEFAULT_HOURS)
   const cardAgeMs = (card) => {
     for (const stamp of [card.completedAt, card.finishedAt, card.updatedAt, card.createdAt]) {
       const at = Date.parse(stamp || '')
@@ -1077,16 +1105,17 @@ export function apply(ctx) {
     }
     return null
   }
+  const retainCard = (board, card, cutoff) => {
+    const lane = board.columns.find((column) => column.id === card.columnId)
+    if (!lane || !TERMINAL_LANE.test(lane.title)) return true
+    const age = cardAgeMs(card)
+    return age === null || age > cutoff
+  }
   const sweepRetention = (board) => {
-    const hours = normRetention(board.settings && board.settings.retentionHours)
+    const hours = retentionHoursOf(board)
     const cutoff = Date.now() - hours * 60 * 60 * 1000
     const before = board.cards.length
-    board.cards = board.cards.filter((card) => {
-      const lane = board.columns.find((column) => column.id === card.columnId)
-      if (!lane || !TERMINAL_LANE.test(lane.title)) return true
-      const age = cardAgeMs(card)
-      return age === null || age > cutoff
-    })
+    board.cards = board.cards.filter((card) => retainCard(board, card, cutoff))
     const removed = before - board.cards.length
     if (removed > 0) record(board, { cardId: null, type: 'board_retention', source: 'system', meta: { removed, hours } })
     return removed
@@ -1106,9 +1135,12 @@ export function apply(ctx) {
 
     switch (method) {
       case 'get': {
-        sweepRetention(board)
         if (a.query !== undefined && (typeof a.query !== 'string' || a.query.length > 200)) return result({ error: 'Search query must be at most 200 characters' })
+        // Retention is applied to the returned clone only: a read must never
+        // drop a card from the shared board (the write paths sweep and save).
         const copy = cloneBoard(board)
+        const cutoff = Date.now() - retentionHoursOf(board) * 60 * 60 * 1000
+        copy.cards = copy.cards.filter((card) => retainCard(copy, card, cutoff))
         copy.cards = copy.cards.filter((card) => matchCardSearch(card, a.query))
         // The import receipt belongs to the read that triggered it; later reads
         // of the same cached board report nothing left to migrate.
@@ -1367,7 +1399,9 @@ export function apply(ctx) {
         else board.cards.push(card)
         if (changedColumn) {
           record(board, { cardId: card.id, type: 'card_moved', source: actor, field: 'columnId', from: fromTitle, to: target.title, meta: { title: card.title } })
-        if (card.lastHeartbeatAt) noteHeartbeat(board, card, actor, 'move')
+          // A move is work on the card even when no clock was running yet; the
+          // one-line-per-minute window keeps the log readable.
+          noteHeartbeat(board, card, actor, 'move')
         }
         await save(workspace, session)
         return result({ message: 'Moved to "' + target.title + '"' })
@@ -1449,18 +1483,26 @@ export function apply(ctx) {
         if (renewing && (!Number.isSafeInteger(ttl) || ttl <= 0)) {
           return result({ error: 'Claim ttlMs must be a positive integer' })
         }
+        const previousHeartbeatAt = card.lastHeartbeatAt
+        const previousClaimExpiresAt = card.claimExpiresAt
         card.lastHeartbeatAt = at
         if (renewing) card.claimExpiresAt = Date.now() + ttl
         // A heartbeat is the card's own log line: the drawer shows the last 20.
         // Rapid beats collapse into one line per minute so the log stays readable.
         const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
         const beatNow = !lastBeat || Date.parse(at) - Date.parse(lastBeat.meta?.at ?? lastBeat.ts) >= 60000
-        const beatMark = beatNow ? board.activities.length : -1
+        // Only the line this heartbeat wrote is rolled back: activities added
+        // by another caller while the save was in flight must survive a refusal.
+        let beatId = null
         if (beatNow) {
           record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
+          beatId = board.activities[board.activities.length - 1]?.id ?? null
         }
         if (!(await save(workspace, session))) {
-          if (beatMark >= 0) board.activities.length = beatMark
+          if (beatId) {
+            const at = board.activities.findIndex((ev) => ev && ev.id === beatId)
+            if (at >= 0) board.activities.splice(at, 1)
+          }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
         return result({
