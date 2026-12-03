@@ -535,9 +535,10 @@ export function apply(ctx) {
   // One board by default: every workspace opens the same file under the DSH
   // home, so a list or a card is created once and is there in every folder.
   // DSH_KANBAN_SCOPE=workspace keeps the old one-board-per-folder behaviour.
-  const GLOBAL_BOARD_DIR = process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
+  const globalBoardDir = () => process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
   const globalScope = () => (process.env.DSH_KANBAN_SCOPE || 'global') !== 'workspace'
-  const storageRoot = (workspace) => (globalScope() ? GLOBAL_BOARD_DIR : workspace.path)
+  const storageRoot = (workspace) => (globalScope() ? globalBoardDir() : workspace.path)
+  // One key for the shared file serialises every workspace behind the same lock.
   const workspaceKey = (workspace) => (globalScope() ? 'global' : String(workspace.id || workspace.path))
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
@@ -552,7 +553,7 @@ export function apply(ctx) {
     if (!fs) return null
     try {
       if (globalScope()) {
-        const target = await fs.resolve(BOARD_FILE, { cwd: GLOBAL_BOARD_DIR })
+        const target = await fs.resolve(BOARD_FILE, { cwd: globalBoardDir() })
         try {
           await fs.readText(target)
           return target
@@ -573,8 +574,7 @@ export function apply(ctx) {
           // Two workspaces can open for the first time at once; if another one
           // seeded the file in between, its board wins and this one is not lost
           // (it is still readable in the workspace it came from).
-          const written = await fs.readText(target)
-          if (written !== text) console.log('dsh-kanban: global board was seeded by another workspace; keeping that one')
+          await fs.readText(target)
         }
         return target
       }
@@ -1385,10 +1385,13 @@ export function apply(ctx) {
         // A heartbeat is the card's own log line: the drawer shows the last 20.
         // Rapid beats collapse into one line per minute so the log stays readable.
         const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-        if (!lastBeat || Date.parse(at) - Date.parse(lastBeat.ts) >= 60000) {
+        const beatNow = !lastBeat || Date.parse(at) - Date.parse(lastBeat.ts) >= 60000
+        const beatMark = beatNow ? board.activities.length : -1
+        if (beatNow) {
           record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
         }
         if (!(await save(workspace, session))) {
+          if (beatMark >= 0) board.activities.splice(beatMark)
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
         return result({
