@@ -744,7 +744,15 @@ test('finished cards older than the retention window are swept', async () => {
   const second = boardHarness(workspace)
   const after = (await second.run('kanban_get')).board
   assert.equal(after.retentionHours, 48, 'the default window is two days')
-  assert.ok(!after.cards.some(card => card.id === created.cardId), 'a Done card older than 48h is gone')
+  assert.ok(!after.cards.some(card => card.id === created.cardId), 'a Done card older than 48h is not shown')
+  // A read hides the card but must not delete it: only the explicit sweep writes
+  // the removal, so an unrelated save can never drop someone else's card.
+  const onDisk = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  assert.ok(onDisk.cards.some(card => card.id === created.cardId), 'a read keeps the card on disk')
+  const swept = await second.run('kanban_sweep_cards')
+  assert.match(swept.message, /Removed 1 finished card/, 'the sweep reports the one card it removed')
+  const pruned = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  assert.ok(!pruned.cards.some(card => card.id === created.cardId), 'the sweep removes it from disk')
 })
 
 test('the owner can change how long finished cards are kept', async () => {

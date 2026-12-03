@@ -966,9 +966,6 @@ export function apply(ctx) {
     const key = workspaceKey(workspace)
     const board = boards.get(key)
     if (!fs || !target || !board) return false
-    // A write is the only place retention reaches disk: a read filters its own
-    // returned clone but must never drop another caller's cards.
-    sweepRetention(board)
     try {
       await fs.writeText(
         target,
@@ -1520,7 +1517,11 @@ export function apply(ctx) {
         // A heartbeat is the card's own log line: the drawer shows the last 20.
         // Rapid beats collapse into one line per minute so the log stays readable.
         const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-        const beatNow = !lastBeat || Date.parse(at) - Date.parse(lastBeat.meta?.at ?? lastBeat.ts) >= 60000
+        // A missing or malformed stamp means "no beat yet", not "a beat just now":
+    // record it, otherwise a card with an unreadable line never heartbeats.
+    const previousBeat = lastBeat ? Date.parse(lastBeat.meta?.at ?? lastBeat.ts) : NaN
+    const beatDelta = Number.isFinite(previousBeat) ? Date.parse(at) - previousBeat : NaN
+    const beatNow = !Number.isFinite(beatDelta) || beatDelta >= 60000
         // Only the line this heartbeat wrote is rolled back: activities added
         // by another caller while the save was in flight must survive a refusal.
         let beatId = null
@@ -1530,8 +1531,8 @@ export function apply(ctx) {
         }
         if (!(await save(workspace, session))) {
           if (beatId) {
-            const at = board.activities.findIndex((ev) => ev && ev.id === beatId)
-            if (at >= 0) board.activities.splice(at, 1)
+            const line = board.activities.findIndex((ev) => ev && ev.id === beatId)
+            if (line >= 0) board.activities.splice(line, 1)
           }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
@@ -1541,6 +1542,32 @@ export function apply(ctx) {
           message: 'Heartbeat recorded',
         })
       }
+
+      case 'sweepCards': {
+
+        const before = board.cards.length
+
+        sweepRetention(board)
+
+        const removed = before - board.cards.length
+
+        if (removed > 0) await save(workspace, session)
+
+        return result({
+
+          removed,
+
+          message: removed
+
+            ? 'Removed ' + removed + ' finished card(s) older than the retention window'
+
+            : 'No finished card was old enough to remove',
+
+        })
+
+      }
+
+      
 
       case 'setRetention': {
         const hours = a.hours
@@ -2393,6 +2420,15 @@ export function apply(ctx) {
       output: output(renderBoard),
       async execute(args, exec) {
         return runTool('setRetention', args, exec)
+      },
+    },
+    {
+      name: 'kanban_sweep_cards',
+      description: 'Drop finished cards (Done, Cancelled, Failed, Blocked lists) older than the board retention window (default 48 hours) and report how many went. The orchestra runs this on its own schedule; call it directly when the board should be lean now.',
+      parameters: { type: 'object', properties: {} },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('sweepCards', args, exec)
       },
     },
     {

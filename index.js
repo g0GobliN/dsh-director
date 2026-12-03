@@ -467,6 +467,15 @@ export function apply(ctx, config = {}) {
           idleMs: Object.fromEntries(purged.map(entry => [entry.id, entry.idleMs])),
         }, 'controller')
       }
+      // Finished cards age on the same clock, but through an explicit call: a
+      // board save must never drop cards as a side effect of a move or a comment.
+      if (kanbanAgent) {
+        try {
+          await kanbanCall('kanban_sweep_cards', {}, kanbanAgent)
+        } catch (error) {
+          company.logEvent('kanban/failed', { reason: 'sweep', error: String(error?.message ?? error) }, 'director')
+        }
+      }
     } finally {
       // The clock must move even when one card failed, otherwise the throttle
       // would retry the failed card on every pump/status call.
