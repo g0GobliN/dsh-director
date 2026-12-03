@@ -560,38 +560,25 @@ export function apply(ctx) {
       const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
       if (globalScope()) {
         // First shared use adopts the board this folder already had, so moving to
-        // the shared file never hides the cards the folder was working on. When
-        // the shared file already exists the two merge by id: opening a second
-        // folder must not drop the cards the first one put there.
-        const readJson = async (path) => {
-          try {
-            const text = await fs.readText(path)
-            return typeof text === 'string' && text.trim() ? JSON.parse(text) : null
-          } catch (err) {
-            if (isNotFound(err)) return null
-            return undefined
-          }
+        // the shared file never hides the cards the folder was working on. Once
+        // the shared board exists it is left exactly as it is: seeding must not
+        // rewrite a board other folders are already using.
+        let exists = true
+        try {
+          await fs.readText(target)
+        } catch (err) {
+          if (!isNotFound(err)) throw err
+          exists = false
         }
-        const local = await readJson(await fs.resolve(BOARD_FILE, { cwd: workspace.path }))
-        if (local && typeof local === 'object') {
-          const shared = await readJson(target)
-          if (shared === undefined) return target
-          const cards = Array.isArray(shared && shared.cards) ? [...shared.cards] : []
-          const seen = new Set(cards.map((card) => card && card.id))
-          for (const card of Array.isArray(local.cards) ? local.cards : []) {
-            if (card && card.id && !seen.has(card.id)) { seen.add(card.id); cards.push(card) }
-          }
-          const columns = Array.isArray(shared && shared.columns) ? [...shared.columns] : []
-          const titles = new Set(columns.map((column) => String(column && column.title).toLowerCase()))
-          for (const column of Array.isArray(local.columns) ? local.columns : []) {
-            const title = String(column && column.title).toLowerCase()
-            if (column && column.id && !titles.has(title)) { titles.add(title); columns.push(column) }
-          }
-          const beforeCards = Array.isArray(shared && shared.cards) ? shared.cards.length : 0
-          const beforeColumns = Array.isArray(shared && shared.columns) ? shared.columns.length : 0
-          if (cards.length !== beforeCards || columns.length !== beforeColumns) {
-            const merged = { ...(shared || local), cards, columns }
-            await fs.writeText(target, JSON.stringify(merged), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+        if (!exists) {
+          try {
+            const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+            const text = await fs.readText(local)
+            if (typeof text === 'string' && text.trim()) {
+              await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+            }
+          } catch {
+            // Nothing to adopt; the first save creates the shared board.
           }
         }
       }
@@ -1179,7 +1166,7 @@ export function apply(ctx) {
     }
   }
 
-  const sweepRetention = (board) => {
+  const pruneFinishedCards = (board) => {
     const hours = retentionHoursOf(board)
     const cutoff = Date.now() - hours * 60 * 60 * 1000
     const before = board.cards.length
@@ -1593,7 +1580,7 @@ export function apply(ctx) {
           return result({ error: 'Could not archive the finished cards; nothing was removed' })
         }
         const before = board.cards.length
-        sweepRetention(board)
+        pruneFinishedCards(board)
         const removed = before - board.cards.length
         if (removed > 0) await save(workspace, session)
         return result({
