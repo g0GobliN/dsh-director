@@ -46,15 +46,20 @@ function fakeHost() {
         return () => {}
       },
       async execute({ calls }) {
+        // A malformed payload is a test bug, not a reason to crash the fake
+        // host; the caller's assertion reports the missing call.
+        const parseArguments = raw => {
+          if (typeof raw !== 'string' || !raw.trim()) return {}
+          try {
+            const parsed = JSON.parse(raw)
+            return parsed && typeof parsed === 'object' ? parsed : {}
+          } catch {
+            return {}
+          }
+        }
         return {
           results: calls.map(call => {
-            let args = {}
-            try {
-              args = JSON.parse(call.arguments)
-            } catch {
-              // A malformed payload is a test bug, not a reason to crash the
-              // fake host; the caller's assertion reports the missing call.
-            }
+            const args = parseArguments(call.arguments)
             state.executed.push({ name: call.name, args })
             return {
               callId: call.id,

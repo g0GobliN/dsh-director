@@ -557,7 +557,31 @@ export function apply(ctx) {
     const fs = getFs()
     if (!fs) return null
     try {
-      return await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
+      const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
+      if (globalScope()) {
+        // First shared use adopts the board this folder already had, so moving
+        // to the shared file never hides the cards the folder was working on.
+        let exists = true
+        try {
+          await fs.readText(target)
+        } catch (err) {
+          if (!isNotFound(err)) throw err
+          exists = false
+        }
+        if (!exists) {
+          try {
+            const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+            const text = await fs.readText(local)
+            if (typeof text === 'string' && text.trim()) {
+              await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace))
+              console.log('dsh-kanban: Shared board seeded from ' + workspace.path)
+            }
+          } catch {
+            // Nothing to adopt; the first save creates the shared board.
+          }
+        }
+      }
+      return target
     } catch (err) {
       console.log(
         'dsh-kanban: Failed to resolve workspace board file ' + workspaceKey(workspace) + ': ' + ((err && err.message) || err),

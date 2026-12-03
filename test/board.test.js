@@ -33,6 +33,23 @@ const temp = prefix => {
 
 const BOARD_FILE = '.dsh-kanban.json'
 const iso = ms => new Date(ms).toISOString()
+
+// Tests read the board file directly, so a malformed write must fail with the
+// file name and the parser's message instead of an unhandled exception.
+const readSavedBoard = file => {
+  let text
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (err) {
+    assert.fail('the saved board must be readable: ' + err.message)
+  }
+  assert.ok(text.trim(), 'the saved board must not be empty')
+  try {
+    return JSON.parse(text)
+  } catch (err) {
+    assert.fail('the saved board must be valid JSON: ' + err.message)
+  }
+}
 const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed']
 
 // ---- the board plugin, against a real directory ----------------------------
@@ -233,12 +250,7 @@ test('a version 6 board migrates with empty timing fields', async () => {
   for (const field of ['startedAt', 'lastHeartbeatAt', 'finishedAt', 'agentId', 'workerId']) {
     assert.equal(card[field], null, `${field} must start empty on a migrated card`)
   }
-  let saved
-  try {
-    saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
-  } catch (err) {
-    assert.fail('the saved board must be readable JSON: ' + err.message)
-  }
+  const saved = readSavedBoard(join(workspace, BOARD_FILE))
   assert.equal(saved.schemaVersion, 8)
 })
 
@@ -612,7 +624,7 @@ test('a legacy board file imports only open cards and cannot duplicate them', as
   assert.equal(second.skipped, 0)
   assert.equal(second.board.cards.length, 2, 'the legacy file must not duplicate cards')
 
-  const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  const saved = readSavedBoard(join(workspace, BOARD_FILE))
   assert.equal(saved.schemaVersion, 8)
   assert.equal(saved.cards.length, 2)
 })
@@ -636,7 +648,7 @@ test('an import that finds nothing still marks the board as imported', async () 
   const second = await run('kanban_get')
   assert.equal(second.migrated, 0)
   assert.equal(second.skipped, 0, 'a scan that already ran reports nothing left')
-  const saved = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  const saved = readSavedBoard(join(workspace, BOARD_FILE))
   assert.equal(saved.activities.filter((activity) => activity.type === 'board_migrated').length, 1, 'the scan is recorded once, not on every read')
 })
 
@@ -695,6 +707,28 @@ test('one board is shared by every folder, and DSH_KANBAN_SCOPE=workspace opts o
   }
 })
 
+test('the first shared use adopts the folder board it already had', async () => {
+  const home = temp('director-board-adopt-home-')
+  const workspace = temp('director-board-adopt-ws-')
+  process.env.DSH_KANBAN_HOME = workspace
+  process.env.DSH_KANBAN_SCOPE = 'workspace'
+  try {
+    const local = boardHarness(workspace)
+    const own = (await local.run('kanban_get')).board
+    const created = await local.run('kanban_add_card', { title: 'Carried over', columnId: listOf(own, 'In Progress').id })
+    assert.ok(existsSync(join(workspace, BOARD_FILE)), 'the folder board is written first')
+    delete process.env.DSH_KANBAN_SCOPE
+    process.env.DSH_KANBAN_HOME = home
+    const shared = boardHarness(workspace, { home, shared: true })
+    const view = (await shared.run('kanban_get')).board
+    assert.ok(view.cards.some(card => card.id === created.cardId), 'the folder board is adopted on first shared use')
+    assert.ok(existsSync(join(home, BOARD_FILE)), 'the adopted board now lives in the shared root')
+  } finally {
+    delete process.env.DSH_KANBAN_SCOPE
+    process.env.DSH_KANBAN_HOME = sharedHome
+  }
+})
+
 test('finished cards older than the retention window are swept', async () => {
   const workspace = temp('director-board-retention-')
   const first = boardHarness(workspace)
@@ -702,7 +736,7 @@ test('finished cards older than the retention window are swept', async () => {
   const created = await first.run('kanban_add_card', { title: 'Old work', columnId: listOf(board, 'In Progress').id })
   await first.run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Done').id })
   const file = join(workspace, BOARD_FILE)
-  const raw = JSON.parse(readFileSync(file, 'utf8'))
+  const raw = readSavedBoard(file)
   const stamp = iso(Date.now() - 50 * 60 * 60 * 1000)
   raw.cards[0].completedAt = stamp
   raw.cards[0].createdAt = stamp
