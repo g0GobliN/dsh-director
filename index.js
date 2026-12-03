@@ -1450,6 +1450,9 @@ export function apply(ctx, config = {}) {
           continue
         }
         const result = await startWorker(exec.agent, task, agent, exec.signal)
+        // A card that was queued in Todo must move to In Progress the moment
+        // the pump starts it; the spawn-time sync saw it as pending.
+        if (!result.queued) void syncKanban(company.getTask(task.id), exec.agent, 'pump')
         started.push(result.queued ? { taskId: task.id, queued: true, reason: result.reason } : { taskId: task.id, childId: result.childId })
         if (result.claimDenied) break
       }

@@ -99,6 +99,10 @@ function fakeBoard({ columns = [], cards = [], failOn, failOnceOn, loseResponseO
       if (card) card.columnId = args.columnId
       return envelope({ message: 'Card moved' })
     }
+    if (name === 'kanban_delete_column') {
+      state.columns = state.columns.filter(column => column.id !== args.id)
+      return envelope({ message: 'List deleted' })
+    }
     if (name === 'kanban_add_comment') return envelope({ message: 'Comment added' })
     throw new Error(`unexpected tool ${name}`)
   }
@@ -473,4 +477,29 @@ test('a review card says whether work is running, waiting, done or cancelled', (
   const note = cardNote({ id: 't1', status: 'REVIEW_REQUIRED', report: 'DIRECTOR-VERDICT: PASS', flow: { stage: 'review', round: 2 } })
   assert.match(note, /\*\*Review\*\*: passed, waiting for the gate/)
   assert.match(note, /\*\*Stage\*\*: review \(round 2\)/)
+})
+
+test('a duplicated list is not created again, and the copy holding cards wins', async () => {
+  const { call, calls, state } = fakeBoard({
+    columns: [
+      { id: 'c1', title: 'Todo' },
+      { id: 'c2', title: 'In Progress' },
+      { id: 'c3', title: 'Blocked' },
+      { id: 'c4', title: 'Review' },
+      { id: 'c5', title: 'in PR' },
+      { id: 'c6', title: 'Done' },
+      { id: 'c7', title: 'Cancelled' },
+      { id: 'c8', title: 'Failed' },
+      { id: 'c9', title: 'Cancelled' },
+    ],
+    cards: [{ id: 'card-a', title: 'Old cancelled work', columnId: 'c9' }],
+  })
+  const bridge = createKanbanBridge({ call })
+  const link = await bridge.syncTask({ id: 't9', subject: 'Cancel me', status: 'CANCELLED' })
+  assert.equal(link.column, 'Cancelled')
+  // No new list was added: the duplicate title is already covered.
+  assert.deepEqual(calls.filter(([name]) => name === 'kanban_add_column'), [])
+  // The card joined the list that already held the cancelled card.
+  assert.equal(state.cards.get(link.cardId).columnId, 'c9')
+  assert.ok(!state.columns.some(column => column.id === 'c10'))
 })
