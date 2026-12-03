@@ -532,13 +532,19 @@ export function apply(ctx) {
 
   // ---- Persistence target resolution ----
   const BOARD_FILE = '.dsh-kanban.json'
-  // Lists (Todo, In Progress, In PR, ...) are shared by every folder, while
-  // cards stay in the folder's own board file: a task belongs to the project
-  // it was written in and must not appear in another project's board.
+  // One board by default: every folder opens the same file under the DSH home,
+  // so a list or a card is created once and is there in every folder. Set
+  // DSH_KANBAN_SCOPE=workspace to keep the old one-board-per-folder behaviour.
+  // The lists file is always shared, so a folder never opens without In PR.
   const LANES_FILE = 'lanes.json'
   const globalBoardDir = () => process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
-  const storageRoot = (workspace) => workspace.path
-  const workspaceKey = (workspace) => String(workspace.id || workspace.path)
+  const globalScope = () => process.env.DSH_KANBAN_SCOPE !== 'workspace'
+  const storageRoot = (workspace) => (globalScope() ? globalBoardDir() : workspace.path)
+  // The key is also the board-cache and mutation-queue key: the shared board is
+  // one entry per shared root, or two folders could mutate the same file from
+  // two cached copies at once.
+  const workspaceKey = (workspace) =>
+    globalScope() ? 'global:' + globalBoardDir() : String(workspace.id || workspace.path)
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
     const resolved =
@@ -551,7 +557,7 @@ export function apply(ctx) {
     const fs = getFs()
     if (!fs) return null
     try {
-      return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+      return await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
     } catch (err) {
       console.log(
         'dsh-kanban: Failed to resolve workspace board file ' + workspaceKey(workspace) + ': ' + ((err && err.message) || err),

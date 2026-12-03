@@ -37,7 +37,12 @@ const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Can
 
 // ---- the board plugin, against a real directory ----------------------------
 
-function boardHarness(workspace = temp('director-board-ws-')) {
+function boardHarness(workspace = temp('director-board-ws-'), options = {}) {
+  // The board is shared by every folder by default, so a harness points the
+  // shared root at its own temp folder: tests stay isolated and still exercise
+  // the real (global) code path rather than a per-folder one.
+  if (options.home) process.env.DSH_KANBAN_HOME = options.home
+  else if (!options.shared) process.env.DSH_KANBAN_HOME = workspace
   const tools = new Map()
   const fsApi = {
     async resolve(path, options = {}) {
@@ -661,23 +666,30 @@ test('the same owner reclaiming keeps its lease instead of rotating the token', 
   assert.equal(other.ok, false, 'another owner is still refused')
 })
 
-test('lists are shared across workspaces while cards stay in their own board', async () => {
+test('one board is shared by every folder, and DSH_KANBAN_SCOPE=workspace opts out', async () => {
   const home = temp('director-board-lanes-')
-  process.env.DSH_KANBAN_HOME = home
   try {
-    const first = boardHarness()
-    const second = boardHarness()
+    const first = boardHarness(undefined, { home, shared: true })
     const board = (await first.run('kanban_get')).board
-    await first.run('kanban_add_column', { title: 'In PR' })
-    const created = await first.run('kanban_add_card', {
-      title: 'Only here',
-      columnId: listOf(board, 'In Progress').id,
-    })
-    const other = (await second.run('kanban_get')).board
-    assert.ok(other.columns.some(column => column.title === 'In PR'), 'a list created in one workspace is offered in another')
-    assert.ok(!other.cards.some(card => card.id === created.cardId), 'a card never crosses into another workspace')
+    const created = await first.run('kanban_add_card', { title: 'Seen everywhere', columnId: listOf(board, 'In Progress').id })
     assert.ok(existsSync(join(home, 'lanes.json')), 'the shared list file lives under the configured home')
-    assert.ok(!existsSync(join(home, '.dsh-kanban.json')), 'cards are not stored in the shared directory')
+    assert.ok(existsSync(join(home, '.dsh-kanban.json')), 'the shared board lives under the configured home')
+    const second = boardHarness(undefined, { home, shared: true })
+    const other = (await second.run('kanban_get')).board
+    assert.ok(other.cards.some(card => card.id === created.cardId), 'the same card is on the one board')
+
+    process.env.DSH_KANBAN_SCOPE = 'workspace'
+    try {
+      const workspace = temp('director-board-private-')
+      const privateBoard = boardHarness(workspace)
+      const own = (await privateBoard.run('kanban_get')).board
+      const local = await privateBoard.run('kanban_add_card', { title: 'Local only', columnId: listOf(own, 'In Progress').id })
+      assert.ok(!own.cards.some(card => card.id === created.cardId), 'a folder-scoped board starts on its own cards')
+      assert.ok(existsSync(join(workspace, '.dsh-kanban.json')), 'the opt-out writes into the folder')
+      assert.ok(local.cardId, 'the folder-scoped board accepts a card')
+    } finally {
+      delete process.env.DSH_KANBAN_SCOPE
+    }
   } finally {
     process.env.DSH_KANBAN_HOME = sharedHome
   }
