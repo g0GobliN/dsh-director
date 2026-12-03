@@ -587,6 +587,26 @@ export function apply(ctx, config = {}) {
     if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
   })
 
+  // Not every host emits `subagent/progress`, so a running worker can look
+  // dead while it is simply thinking. One slow ticker proves liveness: it
+  // renews the company heartbeat (which keeps the slot from being reconciled
+  // away) and moves the card's clock, so the board shows an agent at work
+  // instead of a card that went quiet. Sixty seconds is slow enough to cost
+  // nothing and fast enough that a card never reads as stale.
+  const livenessTick = setInterval(() => {
+    for (const worker of company.workers.active) {
+      if (!worker?.taskId) continue
+      company.heartbeat(worker.id)
+      company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+      const task = company.getTask(worker.taskId)
+      if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+    }
+  }, 60 * 1000)
+  livenessTick.unref?.()
+  const stopTicker = () => clearInterval(livenessTick)
+  ctx.on('dispose', stopTicker)
+  ctx.effect(() => stopTicker)
+
   ctx.on('subagent/end', info => {
     const worker = workerForEvent(info)
     if (!worker) return

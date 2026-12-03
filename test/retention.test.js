@@ -1,8 +1,8 @@
 /**
  * Retention tests (issue #46). The policy is pure, so the thresholds are tested
- * with fixed timestamps and an injected `now`; only the last case drives the
- * real plugin to prove that a purge reaches the store, the bridge and the event
- * stream.
+ * with fixed timestamps and an injected `now`; the last cases drive the real
+ * plugin to prove that the owner's setting reaches the sweep and that a purge
+ * reaches the store, the bridge and the event stream.
  */
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
@@ -27,6 +27,11 @@ import {
 const HOUR = 60 * 60 * 1000
 // A fixed instant: the policy must not depend on the wall clock.
 const NOW = Date.UTC(2026, 11, 1, 0, 0, 0)
+
+const homes = []
+after(() => {
+  for (const home of homes) rmSync(home, { recursive: true, force: true })
+})
 
 /**
  * A minimal plugin host: the tool registry, the hook surfaces `apply()` needs
@@ -73,23 +78,20 @@ function fakeHost() {
   return { state, ctx }
 }
 
+/**
+ * A temporary company home with the seeded roster pinned to a temporary
+ * workspace, so the goal recorder never appends to the checkout.
+ */
 function seededHome() {
   const home = mkdtempSync(join(tmpdir(), 'director-retention-'))
   const workspace = mkdtempSync(join(tmpdir(), 'director-retention-ws-'))
   homes.push(home, workspace)
   mkdirSync(join(home, 'agents'), { recursive: true })
-  // Pin the seeded agents to a temporary workspace so the goal recorder never
-  // appends to the checkout.
   for (const agent of createCompany({ home }).listAgents()) {
     writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
   }
   return home
 }
-
-const homes = []
-after(() => {
-  for (const home of homes) rmSync(home, { recursive: true, force: true })
-})
 
 test('a 48h-old Done card is purged', () => {
   const task = { id: 'done', status: 'COMPLETED', completedAt: NOW - 48 * HOUR - 1 }
@@ -134,53 +136,46 @@ test('the sweep is throttled to once per sweepEveryMs', () => {
   assert.equal(dueForSweep(null, NOW, PURGE_SWEEP_EVERY_MS), true)
 })
 
+test('the retention window defaults to 48h and ignores unsupported values', () => {
+  assert.equal(DEFAULT_RETENTION_HOURS, 48)
+  assert.deepEqual([...RETENTION_HOUR_OPTIONS], [24, 48, 72, 96])
+  assert.equal(retentionHoursFrom({}), 48)
+  assert.equal(retentionHoursFrom(undefined), 48)
+  assert.equal(retentionHoursFrom({ retention: {} }), 48)
+  // 48h has always been the window, so an unset config must keep it.
+  assert.equal(retentionHoursFrom({}), PURGE_TERMINAL_AFTER_MS / HOUR)
+  assert.equal(retentionHoursFrom({ retentionHours: 24 }), 24)
+  assert.equal(retentionHoursFrom({ retention: { hours: 72 } }), 72)
+  // A settings form or a hand-edited company.json can hand back a string.
+  assert.equal(retentionHoursFrom({ retentionHours: '96' }), 96)
+  // Anything else is ignored, not coerced into a window nobody chose.
+  for (const bad of [25, 12, 0, -24, 48.5, 4800, 'abc', '', null, true, [24]]) {
+    assert.equal(retentionHoursFrom({ retentionHours: bad }), 48, `retentionHours=${JSON.stringify(bad)} falls back to 48`)
+  }
+  assert.equal(terminalAfterMsFrom({ retentionHours: 24 }), 24 * HOUR)
+})
+
+test('a terminalAfterMs override changes which terminal cards are purged', () => {
+  const task = { id: 'thirty', status: 'COMPLETED', completedAt: NOW - 30 * HOUR }
+  assert.deepEqual(purgeable([task], { now: NOW }).purge, [], 'the 48h default keeps a 30h-old card')
+  assert.deepEqual(
+    purgeable([task], { now: NOW, terminalAfterMs: terminalAfterMsFrom({ retentionHours: 24 }) }).purge,
+    [{ id: 'thirty', reason: 'terminal', idleMs: 30 * HOUR }],
+    'a 24h window purges it',
+  )
+  assert.deepEqual(
+    purgeable([task], { now: NOW, terminalAfterMs: terminalAfterMsFrom({ retentionHours: 96 }) }).purge,
+    [],
+    'a 96h window keeps it',
+  )
+  // A non-numeric window must not degrade into "purge everything" (null
+  // compares as 0) or "never purge" (NaN): it falls back to the built-in 48h.
+  assert.deepEqual(purgeable([task], { now: NOW, terminalAfterMs: null }).purge, [])
+})
+
 test('a purge writes one tasks/purged event and deletes the record and its card', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'director-retention-'))
-  const workspace = mkdtempSync(join(tmpdir(), 'director-retention-ws-'))
-  homes.push(home, workspace)
-  mkdirSync(join(home, 'agents'), { recursive: true })
-  // Pin the seeded agents to a temporary workspace so the goal recorder never
-  // appends to the checkout.
-  for (const agent of createCompany({ home }).listAgents()) {
-    writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
-  }
-  const state = { tools: [], executed: [] }
-  const ctx = {
-    tools: {
-      register(definition) {
-        state.tools.push(definition)
-        return () => {}
-      },
-      async execute({ calls }) {
-        return {
-          results: calls.map(call => {
-            let args = {}
-            try {
-              args = JSON.parse(call.arguments)
-            } catch {
-              // A malformed payload is a test bug, not a reason to crash the
-              // fake host; the assertion below will report the missing call.
-            }
-            state.executed.push({ name: call.name, args })
-            return {
-              callId: call.id,
-              result: { isError: false, value: { cardId: args.id }, content: [] },
-            }
-          }),
-        }
-      },
-      guard() {
-        return () => {}
-      },
-    },
-    systemPrompt: { section: () => () => {} },
-    on() {},
-    effect(fn) {
-      fn()
-    },
-    webServer: { register: () => () => {} },
-    subagents: { rootOf: agent => agent, async startActivation() { throw new Error('not used') } },
-  }
+  const home = seededHome()
+  const { state, ctx } = fakeHost()
   const plugin = apply(ctx, { home })
   const company = plugin.company
   const agent = company.listAgents()[0]
@@ -224,4 +219,46 @@ test('a purge writes one tasks/purged event and deletes the record and its card'
   assert.deepEqual(events[0].data.ids, [task.id])
   assert.equal(events[0].data.reason, 'status')
   assert.ok(events[0].data.idleMs[task.id] >= age, 'the event records how long the card was idle')
+})
+
+test('director_config exposes and applies the owner retention window', async () => {
+  const home = seededHome()
+  const { state, ctx } = fakeHost()
+  const plugin = apply(ctx, { home })
+  const company = plugin.company
+
+  const configTool = state.tools.find(tool => tool.name === 'director_config')
+  assert.ok(configTool, 'director_config is registered')
+  const initial = await configTool.execute({ action: 'get' }, {})
+  assert.equal(initial.retentionHours, 48, 'the default window is exposed')
+  assert.equal(initial.retention.terminalAfterMs, PURGE_TERMINAL_AFTER_MS)
+
+  // An unsupported value is normalised on write, not stored for the sweep to
+  // misinterpret as an unbounded (or zero) window.
+  const ignored = await configTool.execute({ action: 'set', patch: { retentionHours: 25 } }, {})
+  assert.equal(ignored.config.retentionHours, 48)
+  assert.equal(company.config.retention.hours, 48)
+
+  const status = state.tools.find(tool => tool.name === 'director_status')
+  company.markSwept(0)
+  const completedAt = Date.now() - 30 * HOUR
+  const task = company.addTask({ subject: 'finished 30h ago', status: 'COMPLETED' })
+  task.createdAt = new Date(completedAt - HOUR).toISOString()
+  task.completedAt = completedAt
+  company.saveTask(task)
+
+  await status.execute({}, {})
+  assert.ok(company.getTask(task.id), 'the default 48h window keeps a 30h-old terminal card')
+
+  const shortened = await configTool.execute({ action: 'set', patch: { retentionHours: 24 } }, {})
+  assert.equal(shortened.config.retentionHours, 24)
+  assert.equal(shortened.config.retention.terminalAfterMs, 24 * HOUR)
+  assert.equal(company.config.retention.hours, 24, 'the owner value is stored in the retention block')
+
+  company.markSwept(0)
+  await status.execute({}, {})
+  assert.equal(company.getTask(task.id), null, 'a 24h window purges the 30h-old terminal card')
+  const purged = company.listEvents().filter(event => event.type === 'tasks/purged')
+  assert.equal(purged.length, 1)
+  assert.deepEqual(purged[0].data.ids, [task.id])
 })
