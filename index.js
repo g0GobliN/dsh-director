@@ -14,6 +14,7 @@ import { createKanbanBridge, parseBoard, summarizeBoard, withoutMirrorBlocker } 
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
+  evidenceDecision,
   flowOf,
   headShaOf,
   hostSignal,
@@ -864,13 +865,77 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * Resolve a card that is waiting in Review from its own report.
+   *
+   * A card outside the stage machine reaches Review when its worker reports and
+   * stays there until the CEO reads it. That makes an autonomous company depend
+   * on a turn it should not need: the report already carries the verdict line,
+   * so the same evidence the flow reads decides the card. The decision itself is
+   * pure (see evidenceDecision); this adapter only writes it to the card and the
+   * board.
+   */
+  async function resolveReviewEvidence(task, parent) {
+    const decision = evidenceDecision(task)
+    if (!decision) return
+    // The receipt names the gate, not the worker: the worker reported, this
+    // decides, and a later reader must be able to tell the two apart.
+    const receipt = {
+      from: 'REVIEW_REQUIRED',
+      to: decision.status === 'COMPLETED' || decision.status === 'BLOCKED' ? null : decision.stage ?? decision.status,
+      actor: 'evidence-gate',
+      verdict: null,
+      decision: decision.status === 'COMPLETED' ? 'completed'
+        : decision.status === 'BLOCKED' ? 'blocked'
+          : decision.status === 'QUEUED' ? 'advanced' : 'held',
+      reason: decision.reason,
+    }
+    if (decision.status === 'QUEUED') {
+      // The flow's own step supplied the repair stage and the round, so the
+      // gate hands the card back exactly as the plan-driven path would.
+      const flow = task.flow ?? {}
+      company.updateTask(task.id, {
+        status: 'QUEUED',
+        blocker: null,
+        subject: stageSubject(task.subject, decision.stage, decision.round),
+        brief: stageBrief(task, { action: 'spawn', stage: decision.stage, round: decision.round }, decision.findings ?? []),
+        findings: decision.findings ?? [],
+        report: null,
+        // No `enabled` is written: this card still has no stage machine, and
+        // the gate is what decides its next report too.
+        flow: {
+          ...flow,
+          stage: decision.stage,
+          round: decision.round,
+          history: [...(Array.isArray(flow.history) ? flow.history : []), { stage: decision.stage, verdict: 'fail', action: 'spawn', findings: decision.findings ?? [], at: new Date().toISOString() }].slice(-10),
+        },
+        transitions: () => receipt,
+      }, 'evidence-gate')
+    } else {
+      company.updateTask(task.id, {
+        status: decision.status,
+        blocker: decision.status === 'REVIEW_REQUIRED' ? decision.reason : null,
+        ...(decision.prUrl ? { prUrl: decision.prUrl } : {}),
+        transitions: () => receipt,
+      }, 'evidence-gate')
+    }
+    company.logEvent('flow/evidence-gate', { taskId: task.id, status: decision.status, reason: decision.reason }, 'evidence-gate')
+    void syncKanban(company.getTask(task.id), parent, 'evidence-gate')
+  }
+
+  /**
    * One card walks the company flow: implement -> verify -> review. A failing
    * stage sends the same card back for repair, and the report's verdict line is
    * the only thing that decides it. Every step is mirrored on the board.
    */
   async function advanceFlow(task, report, parent, worker) {
-    if (!task || !parent || task.flow?.enabled !== true) return
+    if (!task || !parent) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
+    // A card without a stage machine is resolved from its report here; leaving
+    // it in Review is the stall the gate exists to remove.
+    if (task.flow?.enabled !== true) {
+      await resolveReviewEvidence(task, parent)
+      return
+    }
     const flow = flowOf(task)
     // One report advances one stage, once. The card records the worker that was
     // spawned for the current stage, so a repeated end event for the same worker
