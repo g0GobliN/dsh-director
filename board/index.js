@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { matchCardSearch } from './search.js'
 import * as workflowPlugin from './workflow/index.js'
 
@@ -559,25 +559,39 @@ export function apply(ctx) {
     try {
       const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
       if (globalScope()) {
-        // First shared use adopts the board this folder already had, so moving
-        // to the shared file never hides the cards the folder was working on.
-        let exists = true
-        try {
-          await fs.readText(target)
-        } catch (err) {
-          if (!isNotFound(err)) throw err
-          exists = false
-        }
-        if (!exists) {
+        // First shared use adopts the board this folder already had, so moving to
+        // the shared file never hides the cards the folder was working on. When
+        // the shared file already exists the two merge by id: opening a second
+        // folder must not drop the cards the first one put there.
+        const readJson = async (path) => {
           try {
-            const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
-            const text = await fs.readText(local)
-            if (typeof text === 'string' && text.trim()) {
-              await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace))
-              console.log('dsh-kanban: Shared board seeded from ' + workspace.path)
-            }
-          } catch {
-            // Nothing to adopt; the first save creates the shared board.
+            const text = await fs.readText(path)
+            return typeof text === 'string' && text.trim() ? JSON.parse(text) : null
+          } catch (err) {
+            if (isNotFound(err)) return null
+            return undefined
+          }
+        }
+        const local = await readJson(await fs.resolve(BOARD_FILE, { cwd: workspace.path }))
+        if (local && typeof local === 'object') {
+          const shared = await readJson(target)
+          if (shared === undefined) return target
+          const cards = Array.isArray(shared && shared.cards) ? [...shared.cards] : []
+          const seen = new Set(cards.map((card) => card && card.id))
+          for (const card of Array.isArray(local.cards) ? local.cards : []) {
+            if (card && card.id && !seen.has(card.id)) { seen.add(card.id); cards.push(card) }
+          }
+          const columns = Array.isArray(shared && shared.columns) ? [...shared.columns] : []
+          const titles = new Set(columns.map((column) => String(column && column.title).toLowerCase()))
+          for (const column of Array.isArray(local.columns) ? local.columns : []) {
+            const title = String(column && column.title).toLowerCase()
+            if (column && column.id && !titles.has(title)) { titles.add(title); columns.push(column) }
+          }
+          const beforeCards = Array.isArray(shared && shared.cards) ? shared.cards.length : 0
+          const beforeColumns = Array.isArray(shared && shared.columns) ? shared.columns.length : 0
+          if (cards.length !== beforeCards || columns.length !== beforeColumns) {
+            const merged = { ...(shared || local), cards, columns }
+            await fs.writeText(target, JSON.stringify(merged), undefined, undefined, writePolicyFor(workspace))
           }
         }
       }
@@ -941,7 +955,7 @@ export function apply(ctx) {
           migrated = true
         }
       }
-      mergeSharedLanes(board, await readSharedLanes())
+      if (globalScope()) mergeSharedLanes(board, await readSharedLanes())
       boards.set(key, board)
       if (migrated && fs && target) {
         try {
@@ -985,7 +999,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
-      await syncSharedLanes(session, board)
+      if (globalScope()) await syncSharedLanes(session, board)
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -1138,6 +1152,33 @@ export function apply(ctx) {
     const age = cardAgeMs(card)
     return age === null || age > cutoff
   }
+  // A sweep must be recoverable: the removed cards go into an archive next to
+  // the board before the board file loses them.
+  const archiveCards = async (workspace, cards, hours) => {
+    const fs = getFs()
+    const target = await targetOf(workspace)
+    if (!fs || !target || !cards.length) return false
+    const path = join(dirname(target), 'board-archive.json')
+    try {
+      let entries = []
+      try {
+        const text = await fs.readText(path)
+        const parsed = typeof text === 'string' && text.trim() ? JSON.parse(text) : []
+        if (Array.isArray(parsed)) entries = parsed
+      } catch {
+        entries = []
+      }
+      const removedAt = new Date().toISOString()
+      for (const card of cards) entries.push({ removedAt, hours, card })
+      // Bounded: the newest 500 removed cards are enough to recover a mistake
+      // without turning the archive into a second board.
+      await fs.writeText(path, JSON.stringify(entries.slice(-500)), undefined, undefined, writePolicyFor(workspace))
+      return true
+    } catch {
+      return false
+    }
+  }
+
   const sweepRetention = (board) => {
     const hours = retentionHoursOf(board)
     const cutoff = Date.now() - hours * 60 * 60 * 1000
@@ -1166,8 +1207,6 @@ export function apply(ctx) {
         // Retention is applied to the returned clone only: a read must never
         // drop a card from the shared board (the write paths sweep and save).
         const copy = cloneBoard(board)
-        const cutoff = Date.now() - retentionHoursOf(board) * 60 * 60 * 1000
-        copy.cards = copy.cards.filter((card) => retainCard(copy, card, cutoff))
         copy.cards = copy.cards.filter((card) => matchCardSearch(card, a.query))
         // The import receipt belongs to the read that triggered it; later reads
         // of the same cached board report nothing left to migrate.
@@ -1520,7 +1559,7 @@ export function apply(ctx) {
         // A missing or malformed stamp means "no beat yet", not "a beat just now":
     // record it, otherwise a card with an unreadable line never heartbeats.
     const previousBeat = lastBeat ? Date.parse(lastBeat.meta?.at ?? lastBeat.ts) : NaN
-    const beatDelta = Number.isFinite(previousBeat) ? Date.parse(at) - previousBeat : NaN
+    const beatDelta = Number.isFinite(previousBeat) ? Date.now() - previousBeat : NaN
     const beatNow = !Number.isFinite(beatDelta) || beatDelta >= 60000
         // Only the line this heartbeat wrote is rolled back: activities added
         // by another caller while the save was in flight must survive a refusal.
@@ -1544,30 +1583,23 @@ export function apply(ctx) {
       }
 
       case 'sweepCards': {
-
+        const hours = retentionHoursOf(board)
+        const cutoff = Date.now() - hours * 60 * 60 * 1000
+        const doomed = board.cards.filter((card) => !retainCard(board, card, cutoff))
+        if (doomed.length > 0 && !(await archiveCards(workspace, doomed, hours))) {
+          return result({ error: 'Could not archive the finished cards; nothing was removed' })
+        }
         const before = board.cards.length
-
         sweepRetention(board)
-
         const removed = before - board.cards.length
-
         if (removed > 0) await save(workspace, session)
-
         return result({
-
           removed,
-
           message: removed
-
             ? 'Removed ' + removed + ' finished card(s) older than the retention window'
-
             : 'No finished card was old enough to remove',
-
         })
-
       }
-
-      
 
       case 'setRetention': {
         const hours = a.hours
