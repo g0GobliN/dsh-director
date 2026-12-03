@@ -591,7 +591,7 @@ export function apply(ctx) {
           const beforeColumns = Array.isArray(shared && shared.columns) ? shared.columns.length : 0
           if (cards.length !== beforeCards || columns.length !== beforeColumns) {
             const merged = { ...(shared || local), cards, columns }
-            await fs.writeText(target, JSON.stringify(merged), undefined, undefined, writePolicyFor(workspace))
+            await fs.writeText(target, JSON.stringify(merged), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
           }
         }
       }
@@ -1172,7 +1172,7 @@ export function apply(ctx) {
       for (const card of cards) entries.push({ removedAt, hours, card })
       // Bounded: the newest 500 removed cards are enough to recover a mistake
       // without turning the archive into a second board.
-      await fs.writeText(path, JSON.stringify(entries.slice(-500)), undefined, undefined, writePolicyFor(workspace))
+      await fs.writeText(path, JSON.stringify(entries.slice(-500)), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
       return true
     } catch {
       return false
@@ -1572,6 +1572,9 @@ export function apply(ctx) {
           if (beatId) {
             const line = board.activities.findIndex((ev) => ev && ev.id === beatId)
             if (line >= 0) board.activities.splice(line, 1)
+            // Write the rollback too: leaving the line in the file while memory drops
+            // it would make the drawer disagree with the next load.
+            try { await save(workspace, session) } catch { /* the refusal below stands */ }
           }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
