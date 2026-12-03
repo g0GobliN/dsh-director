@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { matchCardSearch } from './search.js'
 import * as workflowPlugin from './workflow/index.js'
 
@@ -530,19 +533,36 @@ export function apply(ctx) {
 
   // ---- Persistence target resolution ----
   const BOARD_FILE = '.dsh-kanban.json'
-  const workspaceKey = (workspace) => String(workspace.id || workspace.path)
+  // One board by default: every workspace opens the same file under the DSH
+  // home, so a list or a card is created once and is there in every folder.
+  // DSH_KANBAN_SCOPE=workspace keeps the old one-board-per-folder behaviour.
+  const GLOBAL_BOARD_DIR = process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
+  const globalScope = () => (process.env.DSH_KANBAN_SCOPE || 'global') !== 'workspace'
+  const storageRoot = (workspace) => (globalScope() ? GLOBAL_BOARD_DIR : workspace.path)
+  const workspaceKey = (workspace) => (globalScope() ? 'global' : String(workspace.id || workspace.path))
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
     const resolved =
       policy && typeof policy.resolve === 'function'
         ? policy.resolve(session ? { session } : {})
         : { mode: (policy && policy.defaultMode) || 'workspace-write' }
-    return { ...resolved, workspaceRoot: workspace.path }
+    return { ...resolved, workspaceRoot: storageRoot(workspace) }
   }
   const resolveFile = async (workspace) => {
     const fs = getFs()
     if (!fs) return null
     try {
+      if (globalScope()) {
+        mkdirSync(GLOBAL_BOARD_DIR, { recursive: true })
+        const target = join(GLOBAL_BOARD_DIR, BOARD_FILE)
+        // First global use adopts the board this workspace already had, so the
+        // switch never starts the user from an empty board.
+        if (!existsSync(target)) {
+          const seeded = join(workspace.path, BOARD_FILE)
+          if (existsSync(seeded)) copyFileSync(seeded, target)
+        }
+        return target
+      }
       return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
     } catch (err) {
       console.log(
@@ -570,7 +590,7 @@ export function apply(ctx) {
     const key = workspaceKey(workspace)
     try {
       const text = await fs.readText(target)
-      const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: workspace.path })
+      const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: storageRoot(workspace) })
       await fs.writeText(backupTarget, text, undefined, undefined, writePolicyFor(workspace, session))
       return backupTarget
     } catch (err) {
@@ -606,7 +626,7 @@ export function apply(ctx) {
     for (const name of LEGACY_BOARD_FILES) {
       let target
       try {
-        target = await fs.resolve(name, { cwd: workspace.path })
+        target = await fs.resolve(name, { cwd: storageRoot(workspace) })
       } catch {
         continue
       }
@@ -1767,7 +1787,7 @@ export function apply(ctx) {
       for (const workspace of workspaces) {
         const key = workspaceKey(workspace)
         try {
-          const target = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+          const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
           const text = await fs.readText(target)
           found++
           const parsed = parseBoardText(text)
@@ -1784,7 +1804,7 @@ export function apply(ctx) {
           } else {
             corrupt++
             const suffix = 'corrupt-' + timestamp()
-            const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: workspace.path })
+            const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: storageRoot(workspace) })
             await fs.writeText(backupTarget, text, undefined, undefined, writePolicyFor(workspace))
             console.log('dsh-kanban: Startup check ' + key + ': corrupt data file (' + parsed.kind + '); backed up to ' + BOARD_FILE + '.' + suffix)
           }

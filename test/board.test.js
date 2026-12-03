@@ -13,6 +13,10 @@ import { apply as applyBoard } from '../board/index.js'
 import { apply as applyDirector } from '../index.js'
 import { createCompany } from '../lib/core.js'
 
+// These tests exercise the workspace-scoped store; the global default is
+// covered by its own test at the end of the file.
+process.env.DSH_KANBAN_SCOPE = 'workspace'
+
 const dirs = []
 after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
@@ -653,4 +657,28 @@ test('the same owner reclaiming keeps its lease instead of rotating the token', 
   assert.equal(second.claimToken, first.claimToken, 'the token a live heartbeat holds stays valid')
   const other = await run('kanban_claim', { cardId: created.cardId, owner: 'qa', ttlMs: 60_000 })
   assert.equal(other.ok, false, 'another owner is still refused')
+})
+
+test('the board is one file across workspaces unless the scope says otherwise', async () => {
+  const home = temp('director-board-global-')
+  process.env.DSH_KANBAN_SCOPE = 'global'
+  process.env.DSH_KANBAN_HOME = home
+  try {
+    const first = boardHarness()
+    const second = boardHarness()
+    const board = (await first.run('kanban_get')).board
+    const created = await first.run('kanban_add_card', {
+      title: 'Shared everywhere',
+      columnId: listOf(board, 'In Progress').id,
+    })
+    const other = (await second.run('kanban_get')).board
+    assert.ok(
+      other.cards.some(card => card.id === created.cardId),
+      'a card created in one workspace must be visible in another',
+    )
+    assert.ok(existsSync(join(home, '.dsh-kanban.json')), 'the shared board lives under the configured home')
+  } finally {
+    delete process.env.DSH_KANBAN_SCOPE
+    delete process.env.DSH_KANBAN_HOME
+  }
 })
