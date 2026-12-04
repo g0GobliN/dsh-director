@@ -667,11 +667,22 @@ export function apply(ctx, config = {}) {
       return null
     }
   }
+  const missedImprover = new Set()
   const improver = new Proxy({}, {
     get(_target, property) {
       const scoped = storage.getStore()?.company ?? soleCompany()
       if (!scoped) {
-        throw new WorkspaceIdentityError('improvements need a workspace context', { property: String(property) })
+        // A timer or a route reading the improver must not throw: with several
+        // workspaces an unscoped read answers empty and says so once, while a
+        // write still refuses because it cannot know where the record belongs.
+        if (!missedImprover.has(String(property))) {
+          missedImprover.add(String(property))
+          hub.logEvent('improve/unresolved', { property: String(property) }, 'plugin')
+        }
+        if (property === 'list' || property === 'review') return () => []
+        return () => {
+          throw new WorkspaceIdentityError('improvements need a workspace context', { property: String(property) })
+        }
       }
       const value = improverFor(scoped)[property]
       return typeof value === 'function' ? value.bind(improverFor(scoped)) : value
