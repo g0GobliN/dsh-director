@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCompany, migrateHome, readJson } from '../lib/core.js'
+import { Company, createCompany, migrateHome, readJson } from '../lib/core.js'
 import { jsonSafe } from '../lib/json.js'
 import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
@@ -672,5 +672,72 @@ test('the state directory migrates once and leaves the old tree alone', () => {
     assert.equal(existsSync(join(moved, 'after.txt')), true, 'an existing target is never overwritten')
   } finally {
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a registry restored from disk is reclaimed after the grace period instead of holding both slots', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Orphaned child', assignee: 'coder', status: 'RUNNING' })
+    const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(worker.worker.id, 'child-gone')
+    // A restart reads the same home: the child lived in the old process.
+    const restarted = createCompany({ home, now: () => new Date(state.ms) })
+    assert.equal(restarted.activeWorkers().length, 1)
+    assert.equal(restarted.activeWorkers()[0].adopted, true)
+    // Nothing renews an adopted heartbeat, so the grace period must end it.
+    assert.deepEqual(restarted.reconcileWorkers(), [])
+    state.ms += Company.ADOPTED_GRACE_MS + 1000
+    const reclaimed = restarted.reconcileWorkers()
+    assert.equal(reclaimed.length, 1)
+    assert.equal(restarted.activeWorkers().length, 0)
+    assert.equal(restarted.availableSlots(), restarted.config.maxWorkers)
+    const requeued = restarted.getTask(task.id)
+    assert.equal(requeued.status, 'QUEUED')
+    assert.equal(requeued.consecutiveFailures, 1)
+    assert.ok(restarted.listEvents(50).some(event => event.type === 'worker/exited'))
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a real progress event revives an adopted worker before the grace period ends', () => {
+  const home = mkdtempSync(join(tmpdir(), 'director-test-'))
+  try {
+    const { state, company } = clocked(home)
+    const task = company.addTask({ subject: 'Survived reload', assignee: 'coder', status: 'RUNNING' })
+    const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(worker.worker.id, 'child-alive')
+    const restarted = createCompany({ home, now: () => new Date(state.ms) })
+    const adopted = restarted.activeWorkers()[0]
+    restarted.heartbeat(adopted.id)
+    state.ms += Company.ADOPTED_GRACE_MS + 1000
+    assert.deepEqual(restarted.reconcileWorkers(), [])
+    assert.equal(restarted.activeWorkers().length, 1)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a finished or hand-edited card frees its slot without waiting for a heartbeat', () => {
+  const { company, dispose } = workspace()
+  try {
+    const task = company.addTask({ subject: 'Already finished', assignee: 'coder', status: 'RUNNING' })
+    const worker = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: task.id })
+    company.attachChild(worker.worker.id, 'child-1')
+    company.updateTask(task.id, { status: 'COMPLETED' }, 'ceo')
+    assert.equal(company.availableSlots(), company.config.maxWorkers - 1)
+    const released = company.releaseClosedWorkers()
+    assert.equal(released.length, 1)
+    assert.equal(released[0].taskId, task.id)
+    assert.equal(company.availableSlots(), company.config.maxWorkers)
+    // A worker whose card was deleted is just as closed.
+    const orphan = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: 'task-deleted' })
+    assert.equal(orphan.ok, true)
+    assert.equal(company.releaseClosedWorkers().length, 1)
+    assert.equal(company.availableSlots(), company.config.maxWorkers)
+  } finally {
+    dispose()
   }
 })

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { matchCardSearch } from './search.js'
 import * as workflowPlugin from './workflow/index.js'
 
@@ -495,6 +497,15 @@ export function apply(ctx) {
   if (typeof ctx.plugin === 'function') ctx.plugin({ name: workflowPlugin.name, inject: workflowPlugin.inject, apply: workflowPlugin.apply })
   const getFs = () => ctx.get('fs')
   const getPolicy = () => ctx.get('sandboxPolicy')
+  // Every board read goes through one guard: an empty, truncated or hand-edited
+  // file yields the fallback instead of throwing out of the whole tool.
+  const parseJson = (text, fallback) => {
+    try {
+      return JSON.parse(text)
+    } catch {
+      return fallback
+    }
+  }
   const getWorkspaceRegistry = () => ctx.get('workspaceRegistry')
   const getAttachments = () => ctx.get('attachments')
   const imageLimits = () => {
@@ -530,20 +541,137 @@ export function apply(ctx) {
 
   // ---- Persistence target resolution ----
   const BOARD_FILE = '.dsh-kanban.json'
-  const workspaceKey = (workspace) => String(workspace.id || workspace.path)
+  // One board by default: every folder opens the same file under the DSH home,
+  // so a list or a card is created once and is there in every folder. Set
+  // DSH_KANBAN_SCOPE=workspace to keep the old one-board-per-folder behaviour.
+  // The lists file is always shared, so a folder never opens without In PR.
+  const LANES_FILE = 'lanes.json'
+  const globalBoardDir = () => process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
+  const globalScope = () => process.env.DSH_KANBAN_SCOPE !== 'workspace'
+  const storageRoot = (workspace) => (globalScope() ? globalBoardDir() : workspace.path)
+  // The key is also the board-cache and mutation-queue key: the shared board is
+  // one entry per shared root, or two folders could mutate the same file from
+  // two cached copies at once.
+  const workspaceKey = (workspace) =>
+    globalScope() ? 'global:' + globalBoardDir() : String(workspace.id || workspace.path)
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
     const resolved =
       policy && typeof policy.resolve === 'function'
         ? policy.resolve(session ? { session } : {})
         : { mode: (policy && policy.defaultMode) || 'workspace-write' }
-    return { ...resolved, workspaceRoot: workspace.path }
+    return { ...resolved, workspaceRoot: storageRoot(workspace) }
+  }
+  // Two folders can open the shared board at the same instant, and the second
+  // adoption writes over the first. Union everything the adopted board holds
+  // into the file as it stands now, so neither folder's structure is lost.
+  const mergeAdoptedBoard = async (fs, target, adoptedText) => {
+    const mine = parseJson(adoptedText, null)
+    const current = parseJson(await fs.readText(target), null)
+    if (!mine || !current) return
+    const out = { ...current }
+    const sameTitle = (a, b) => laneKey(a) === laneKey(b)
+    if (Array.isArray(mine.columns)) {
+      const columns = Array.isArray(current.columns) ? [...current.columns] : []
+      const ids = new Set(columns.map((c) => c && c.id))
+      for (const col of mine.columns) {
+        if (!col || ids.has(col.id) || columns.some((c) => sameTitle(c, col))) continue
+        columns.push(col)
+        ids.add(col.id)
+      }
+      out.columns = columns
+    }
+    if (Array.isArray(mine.labels)) {
+      const labels = Array.isArray(current.labels) ? [...current.labels] : []
+      const names = new Set(labels.map((l) => String((l && l.name) || '').toLowerCase()))
+      for (const label of mine.labels) {
+        const name = String((label && label.name) || '').toLowerCase()
+        if (!name || names.has(name)) continue
+        labels.push(label)
+        names.add(name)
+      }
+      out.labels = labels
+    }
+    if (Array.isArray(mine.cards)) {
+      const cards = Array.isArray(current.cards) ? [...current.cards] : []
+      const ids = new Set(cards.map((c) => c && c.id))
+      for (const card of mine.cards) {
+        if (!card || ids.has(card.id)) continue
+        cards.push(card)
+        ids.add(card.id)
+      }
+      out.cards = cards
+    }
+    if (Array.isArray(mine.activities)) {
+      const activities = Array.isArray(current.activities) ? [...current.activities] : []
+      const ids = new Set(activities.map((ev) => ev && ev.id))
+      for (const ev of mine.activities) {
+        if (!ev || ids.has(ev.id)) continue
+        activities.push(ev)
+        ids.add(ev.id)
+      }
+      out.activities = activities.slice(-ACTIVITY_LIMIT)
+    }
+    if (!out.settings && mine.settings) out.settings = mine.settings
+    const changed = out.columns?.length !== current.columns?.length
+      || out.labels?.length !== current.labels?.length
+      || out.cards?.length !== current.cards?.length
+      || out.activities?.length !== current.activities?.length
+    if (!changed) return
+    await fs.writeText(target, JSON.stringify(out), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
   }
   const resolveFile = async (workspace) => {
     const fs = getFs()
     if (!fs) return null
     try {
-      return await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+      const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
+      if (globalScope()) {
+        // First shared use adopts the board this folder already had, so moving to
+        // the shared file never hides the cards the folder was working on. Once
+        // the shared board exists it is left exactly as it is: seeding must not
+        // rewrite a board other folders are already using.
+        let exists = true
+        try {
+          await fs.readText(target)
+        } catch (err) {
+          if (!isNotFound(err)) throw err
+          exists = false
+        }
+        if (!exists) {
+          try {
+            const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+            const text = await fs.readText(local)
+            if (typeof text === 'string' && text.trim()) {
+              // Read the shared file again immediately before writing: another
+              // folder can create it between the check and this write, and
+              // adopting over a board that just appeared would drop its cards.
+              let stillMissing = true
+              try {
+                await fs.readText(target)
+                stillMissing = false
+              } catch (err2) {
+                if (!isNotFound(err2)) throw err2
+              }
+              if (stillMissing) {
+                await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+                // A racing writer can still win between the write and the read
+                // below. Re-read the file and union the whole board — cards,
+                // columns, labels, the activity log and settings — so the folder
+                // that lands second keeps what the first one already stored.
+                try {
+                  await mergeAdoptedBoard(fs, target, text)
+                } catch {
+                  // The adopted board is already on disk; a failed merge only
+                  // means the racing writer's copy stands, not that this one lost.
+                }
+              }
+            }
+          } catch {
+            // Nothing to adopt; the first save creates the shared board.
+          }
+        }
+      }
+      return target
     } catch (err) {
       console.log(
         'dsh-kanban: Failed to resolve workspace board file ' + workspaceKey(workspace) + ': ' + ((err && err.message) || err),
@@ -551,6 +679,7 @@ export function apply(ctx) {
       return null
     }
   }
+
   const targetOf = async (workspace) => {
     const key = workspaceKey(workspace)
     if (fileTargets.has(key)) return fileTargets.get(key)
@@ -559,6 +688,67 @@ export function apply(ctx) {
     return target
   }
   const persistedFlag = (workspace) => fileTargets.has(workspaceKey(workspace))
+
+  // ---- Shared lists ----
+  // The lane set lives once under the DSH home so a folder that never opened
+  // this board still shows In PR and Cancelled; no card ever crosses folders.
+  const lanesTarget = async () => {
+    const fs = getFs()
+    if (!fs) return null
+    try {
+      return await fs.resolve(LANES_FILE, { cwd: globalBoardDir() })
+    } catch (err) {
+      return null
+    }
+  }
+  const laneKey = (column) => String((column && column.title) || '').trim().toLowerCase()
+  const readSharedLanes = async () => {
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target) return null
+    try {
+      const text = await fs.readText(target)
+      if (typeof text !== 'string' || !text.trim()) return null
+      const parsed = parseJson(text, null)
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.columns)) return null
+      return parsed.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
+    } catch (err) {
+      return null
+    }
+  }
+  const mergeSharedLanes = (board, shared) => {
+    if (!Array.isArray(shared) || !shared.length) return
+    const have = new Set(board.columns.map(laneKey))
+    for (const column of shared) {
+      if (have.has(laneKey(column))) continue
+      board.columns.push({ id: column.id && !board.columns.some((c) => c.id === column.id) ? column.id : nextId('c'), title: column.title })
+      have.add(laneKey(column))
+    }
+  }
+  const syncSharedLanes = async (session, board) => {
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target || !Array.isArray(board.columns)) return
+    try {
+      const stored = (await readSharedLanes()) || []
+      const byTitle = new Map(stored.map((c) => [laneKey(c), { id: c.id, title: c.title }]))
+      for (const column of board.columns) {
+        if (!byTitle.has(laneKey(column))) byTitle.set(laneKey(column), { id: column.id, title: column.title })
+      }
+      const columns = [...byTitle.values()]
+      await fs.writeText(
+        target,
+        JSON.stringify({ columns, updatedAt: new Date().toISOString() }, null, 2),
+        undefined,
+        undefined,
+        // lanes.json sits in the shared root, so its write policy must be
+        // resolved against that root, not against the folder being saved.
+        writePolicyFor({ id: 'shared-lists', path: globalBoardDir() }, session),
+      )
+    } catch {
+      // A shared-list write is best-effort: the board save must not fail with it.
+    }
+  }
 
   // ---- Board reads and writes ----
 
@@ -570,7 +760,7 @@ export function apply(ctx) {
     const key = workspaceKey(workspace)
     try {
       const text = await fs.readText(target)
-      const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: workspace.path })
+      const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: storageRoot(workspace) })
       await fs.writeText(backupTarget, text, undefined, undefined, writePolicyFor(workspace, session))
       return backupTarget
     } catch (err) {
@@ -757,6 +947,7 @@ export function apply(ctx) {
         activities: [],
         warnings: [],
         migration: { migrated: 0, skipped: 0 },
+        settings: { retentionHours: 48 },
         readOnlyReason: null,
       }
       const fs = getFs()
@@ -775,6 +966,11 @@ export function apply(ctx) {
             board.labels = parsed.data.labels
             board.cards = parsed.data.cards
             board.activities = parsed.data.activities
+            // Retention is read from one normalized place, so a file written
+            // before the setting existed and a live setRetention agree.
+            board.settings = {
+              retentionHours: normRetention(parsed.data.settings && parsed.data.settings.retentionHours),
+            }
             migrated = parsed.migrated
             if (parsed.migrated) {
               const backup = await backupFile(workspace, 'bak-v' + parsed.fromVersion, session)
@@ -835,6 +1031,8 @@ export function apply(ctx) {
           migrated = true
         }
       }
+      if (globalScope()) mergeSharedLanes(board, await readSharedLanes())
+      seedBeatClock(board)
       boards.set(key, board)
       if (migrated && fs && target) {
         try {
@@ -869,6 +1067,7 @@ export function apply(ctx) {
           labels: board.labels,
           cards: board.cards,
           activities: Array.isArray(board.activities) ? board.activities : [],
+          settings: { retentionHours: retentionHoursOf(board) },
         }),
         undefined,
         undefined,
@@ -877,6 +1076,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
+      if (globalScope()) await syncSharedLanes(session, board)
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -943,6 +1143,8 @@ export function apply(ctx) {
         : [],
     })),
     activities: Array.isArray(b.activities) ? b.activities.map((a) => ({ ...a })) : [],
+    settings: { retentionHours: retentionHoursOf(b) },
+    retentionHours: retentionHoursOf(b),
     }
   }
   const summaryOfClone = (clone, at = Date.now()) => ({
@@ -953,6 +1155,7 @@ export function apply(ctx) {
       count: clone.cards.filter((k) => k.columnId === c.id).length,
     })),
     labels: clone.labels.map((l) => ({ name: l.name, color: l.color })),
+    retentionHours: normRetention(clone.retentionHours),
     cards: clone.cards.map((c) => ({
       id: c.id,
       columnId: c.columnId,
@@ -991,6 +1194,99 @@ export function apply(ctx) {
     }
   }
 
+  // A heartbeat is the visible sign that someone is still working the card;
+  // one per card per minute keeps the drawer readable without losing freshness.
+  // The last heartbeat per card is kept in a map seeded from the activity log:
+  // both the heartbeat path and noteHeartbeat used to scan and copy the whole
+  // 5000-entry log on every mutation just to find the newest line for one card.
+  const beatClock = new WeakMap()
+  const beatsOf = (board) => {
+    let map = beatClock.get(board)
+    if (!map) {
+      map = new Map()
+      beatClock.set(board, map)
+    }
+    return map
+  }
+  const lastBeatMs = (board, cardId) => beatsOf(board).get(cardId)
+  const setLastBeat = (board, cardId, ms) => beatsOf(board).set(cardId, ms)
+  const seedBeatClock = (board) => {
+    for (const ev of Array.isArray(board.activities) ? board.activities : []) {
+      if (!ev || ev.type !== 'heartbeat' || !ev.cardId) continue
+      const at = Date.parse(ev.meta && ev.meta.at ? ev.meta.at : ev.ts)
+      if (!Number.isFinite(at)) continue
+      const known = beatsOf(board).get(ev.cardId)
+      if (!Number.isFinite(known) || at > known) beatsOf(board).set(ev.cardId, at)
+    }
+  }
+  const noteHeartbeat = (board, card, actor, action) => {
+    const now = Date.now()
+    const lastAt = lastBeatMs(board, card.id)
+    if (Number.isFinite(lastAt) && now - lastAt < 60000) return
+    setLastBeat(board, card.id, now)
+    record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at: new Date(now).toISOString(), action } })
+  }
+
+  // Finished cards are the ones that pile up; the owner chooses how long they
+  // stay. A card in a terminal lane is dropped once it is older than the
+  // configured window, and a card that cannot be dated is always kept.
+  const RETENTION_DEFAULT_HOURS = 48
+  const TERMINAL_LANE = /^(done|completed|cancelled|canceled|failed|blocked)$/i
+  const normRetention = (value) => (Number.isInteger(value) && value >= 1 && value <= 24 * 30 ? value : RETENTION_DEFAULT_HOURS)
+  // settings is the stored field; retentionHours is the clone's flat copy. Read
+  // either, so a loaded board, a clone and a default all agree.
+  const retentionHoursOf = (board) =>
+    normRetention(board ? (board.settings ? board.settings.retentionHours : board.retentionHours) : RETENTION_DEFAULT_HOURS)
+  const cardAgeMs = (card) => {
+    for (const stamp of [card.completedAt, card.finishedAt, card.updatedAt, card.createdAt]) {
+      const at = Date.parse(stamp || '')
+      if (Number.isFinite(at)) return at
+    }
+    return null
+  }
+  const retainCard = (board, card, cutoff) => {
+    const lane = board.columns.find((column) => column.id === card.columnId)
+    if (!lane || !TERMINAL_LANE.test(lane.title)) return true
+    const age = cardAgeMs(card)
+    return age === null || age > cutoff
+  }
+  // A sweep must be recoverable: the removed cards go into an archive next to
+  // the board before the board file loses them.
+  const archiveCards = async (workspace, cards, hours) => {
+    const fs = getFs()
+    const target = await targetOf(workspace)
+    if (!fs || !target || !cards.length) return false
+    const path = join(dirname(target), 'board-archive.json')
+    try {
+      let entries = []
+      try {
+        const text = await fs.readText(path)
+        const parsed = typeof text === 'string' && text.trim() ? parseJson(text, []) : []
+        if (Array.isArray(parsed)) entries = parsed
+      } catch {
+        entries = []
+      }
+      const removedAt = new Date().toISOString()
+      for (const card of cards) entries.push({ removedAt, hours, card })
+      // Bounded: the newest 500 removed cards are enough to recover a mistake
+      // without turning the archive into a second board.
+      await fs.writeText(path, JSON.stringify(entries.slice(-500)), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const pruneFinishedCards = (board) => {
+    const hours = retentionHoursOf(board)
+    const cutoff = Date.now() - hours * 60 * 60 * 1000
+    const before = board.cards.length
+    board.cards = board.cards.filter((card) => retainCard(board, card, cutoff))
+    const removed = before - board.cards.length
+    if (removed > 0) record(board, { cardId: null, type: 'board_retention', source: 'system', meta: { removed, hours } })
+    return removed
+  }
+
   // ---- Core operations shared by agent tools and browser HTTP ----
   const READ_METHODS = new Set(['get', 'getCard', '_getImage'])
   const dispatchUnlocked = async (workspace, method, args, source, session) => {
@@ -1006,6 +1302,8 @@ export function apply(ctx) {
     switch (method) {
       case 'get': {
         if (a.query !== undefined && (typeof a.query !== 'string' || a.query.length > 200)) return result({ error: 'Search query must be at most 200 characters' })
+        // Retention is applied to the returned clone only: a read must never
+        // drop a card from the shared board (the write paths sweep and save).
         const copy = cloneBoard(board)
         copy.cards = copy.cards.filter((card) => matchCardSearch(card, a.query))
         // The import receipt belongs to the read that triggered it; later reads
@@ -1182,6 +1480,7 @@ export function apply(ctx) {
           if (changedTiming.length > 0) {
             record(board, { cardId: card.id, type: 'card_timing_changed', source: actor, meta: { fields: changedTiming } })
           }
+          noteHeartbeat(board, card, actor, 'update')
           await save(workspace, session)
         }
         return card
@@ -1264,6 +1563,9 @@ export function apply(ctx) {
         else board.cards.push(card)
         if (changedColumn) {
           record(board, { cardId: card.id, type: 'card_moved', source: actor, field: 'columnId', from: fromTitle, to: target.title, meta: { title: card.title } })
+          // A move is work on the card even when no clock was running yet; the
+          // one-line-per-minute window keeps the log readable.
+          noteHeartbeat(board, card, actor, 'move')
         }
         await save(workspace, session)
         return result({ message: 'Moved to "' + target.title + '"' })
@@ -1345,9 +1647,54 @@ export function apply(ctx) {
         if (renewing && (!Number.isSafeInteger(ttl) || ttl <= 0)) {
           return result({ error: 'Claim ttlMs must be a positive integer' })
         }
+        const previousHeartbeatAt = card.lastHeartbeatAt
+        const previousClaimExpiresAt = card.claimExpiresAt
         card.lastHeartbeatAt = at
         if (renewing) card.claimExpiresAt = Date.now() + ttl
-        if (!(await save(workspace, session))) {
+        // A heartbeat is the card's own log line: the drawer shows the last 20.
+        // Rapid beats collapse into one line per minute so the log stays readable.
+        // A missing or unreadable stamp means "no beat yet", not "a beat just now":
+        // record it, otherwise a card whose last line cannot be dated never beats.
+        const previousBeat = lastBeatMs(board, card.id)
+        const beatDelta = Number.isFinite(previousBeat) ? Date.now() - previousBeat : NaN
+        const beatNow = !Number.isFinite(beatDelta) || beatDelta >= 60000
+        // Only the line this heartbeat wrote is rolled back: activities added
+        // by another caller while the save was in flight must survive a refusal.
+        let beatId = null
+        if (beatNow) {
+          record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
+          beatId = board.activities[board.activities.length - 1]?.id ?? null
+          setLastBeat(board, card.id, Date.now())
+        }
+        // A save that throws is a refused heartbeat too: the card must go back
+        // to what the caller had rather than keep a clock the file never saw.
+        let saved = false
+        try {
+          saved = await save(workspace, session)
+        } catch {
+          saved = false
+        }
+        if (!saved) {
+          // The file is the truth after a refused write, so read it back instead
+          // of writing a rollback: a second write can itself fail, and then the
+          // drawer, this call and the next load would each believe something
+          // different. Nothing this call wrote survives the reload.
+          try {
+            const fs = getFs()
+            const target = await targetOf(workspace)
+            if (!fs || !target) throw new Error('no board file to read back')
+            const fresh = parseJson(await fs.readText(target), null)
+        if (!fresh || typeof fresh !== 'object') throw new Error('board file is not readable JSON')
+            if (Array.isArray(fresh.cards)) board.cards = fresh.cards
+            if (Array.isArray(fresh.columns)) board.columns = fresh.columns
+            if (fresh.labels && typeof fresh.labels === 'object') board.labels = fresh.labels
+            if (Array.isArray(fresh.activities)) board.activities = fresh.activities
+            if (fresh.settings && typeof fresh.settings === 'object') board.settings = fresh.settings
+          } catch {
+            card.lastHeartbeatAt = previousHeartbeatAt
+            card.claimExpiresAt = previousClaimExpiresAt
+            setLastBeat(board, card.id, previousBeat)
+          }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
         return result({
@@ -1355,6 +1702,35 @@ export function apply(ctx) {
           card: cloneBoard(board).cards.find((c) => c.id === card.id),
           message: 'Heartbeat recorded',
         })
+      }
+
+      case 'sweepCards': {
+        const hours = retentionHoursOf(board)
+        const cutoff = Date.now() - hours * 60 * 60 * 1000
+        const doomed = board.cards.filter((card) => !retainCard(board, card, cutoff))
+        if (doomed.length > 0 && !(await archiveCards(workspace, doomed, hours))) {
+          return result({ error: 'Could not archive the finished cards; nothing was removed' })
+        }
+        const before = board.cards.length
+        pruneFinishedCards(board)
+        const removed = before - board.cards.length
+        if (removed > 0) await save(workspace, session)
+        return result({
+          removed,
+          message: removed
+            ? 'Removed ' + removed + ' finished card(s) older than the retention window'
+            : 'No finished card was old enough to remove',
+        })
+      }
+
+      case 'setRetention': {
+        const hours = a.hours
+        if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 30) {
+          return result({ error: 'Retention must be a whole number of hours between 1 and 720' })
+        }
+        board.settings = { ...(board.settings || {}), retentionHours: hours }
+        await save(workspace, session)
+        return result({ message: 'Finished cards are now kept for ' + hours + ' hours' })
       }
 
       case 'addColumn': {
@@ -1764,10 +2140,14 @@ export function apply(ctx) {
       let pendingUpgrade = 0
       let unsupported = 0
       let ok = 0
+      const seenTargets = new Set()
       for (const workspace of workspaces) {
         const key = workspaceKey(workspace)
         try {
-          const target = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+          const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
+          // Global scope maps every workspace to one file: read it once.
+          if (seenTargets.has(String(target))) continue
+          seenTargets.add(String(target))
           const text = await fs.readText(target)
           found++
           const parsed = parseBoardText(text)
@@ -1784,7 +2164,7 @@ export function apply(ctx) {
           } else {
             corrupt++
             const suffix = 'corrupt-' + timestamp()
-            const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: workspace.path })
+            const backupTarget = await fs.resolve(BOARD_FILE + '.' + suffix, { cwd: storageRoot(workspace) })
             await fs.writeText(backupTarget, text, undefined, undefined, writePolicyFor(workspace))
             console.log('dsh-kanban: Startup check ' + key + ': corrupt data file (' + parsed.kind + '); backed up to ' + BOARD_FILE + '.' + suffix)
           }
@@ -2181,6 +2561,28 @@ export function apply(ctx) {
       output: output(renderBoard),
       async execute(args, exec) {
         return runTool('setCompletedColumn', args, exec)
+      },
+    },
+    {
+      name: 'kanban_set_retention',
+      description: 'Choose how long finished cards (Done, Cancelled, Failed, Blocked lists) stay on the board before the next read sweeps them away. Whole hours from 1 to 720; the default is 48. The value travels with the board file, so every folder follows the same window.',
+      parameters: {
+        type: 'object',
+        properties: { hours: { type: 'number', description: 'Whole hours finished cards are kept, e.g. 24, 48, 72 or 96' } },
+        required: ['hours'],
+      },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('setRetention', args, exec)
+      },
+    },
+    {
+      name: 'kanban_sweep_cards',
+      description: 'Drop finished cards (Done, Cancelled, Failed, Blocked lists) older than the board retention window (default 48 hours) and report how many went. The orchestra runs this on its own schedule; call it directly when the board should be lean now.',
+      parameters: { type: 'object', properties: {} },
+      output: output(renderBoard),
+      async execute(args, exec) {
+        return runTool('sweepCards', args, exec)
       },
     },
     {

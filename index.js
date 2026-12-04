@@ -10,10 +10,11 @@ import { createCompany } from './lib/core.js'
 import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
-import { createKanbanBridge, parseBoard, withoutMirrorBlocker } from './lib/kanban.js'
+import { createKanbanBridge, parseBoard, summarizeBoard, withoutMirrorBlocker } from './lib/kanban.js'
 import { ceoSection, workerPrompt } from './lib/prompt.js'
 import {
   agentForStage,
+  evidenceDecision,
   flowOf,
   headShaOf,
   hostSignal,
@@ -30,7 +31,7 @@ import { defaultPlan } from './lib/plan.js'
 import { describe, latest } from './lib/transitions.js'
 import { allowMerge, claimAllowance, clearClaim, consumeAllowance, hasAllowance, prNumberOf } from './lib/release.js'
 import { ensureGoalFile, excludeGoals, recordGoal } from './lib/goals.js'
-import { dueForSweep, purgeable } from './lib/retention.js'
+import { dueForSweep, purgeable, retentionHoursFrom, terminalAfterMsFrom } from './lib/retention.js'
 
 export const name = 'dsh-director'
 export const inject = ['tools', 'systemPrompt', 'webServer', 'subagents']
@@ -433,7 +434,9 @@ export function apply(ctx, config = {}) {
     }
     const { purge } = purgeable(company.listTasks(), {
       now,
-      terminalAfterMs: policy.terminalAfterMs,
+      // The owner picks the terminal window in whole hours (issue #76); the
+      // built-in 48h constant stays the fallback any other caller relies on.
+      terminalAfterMs: terminalAfterMsFrom(company.config),
       staleAfterMs: policy.staleAfterMs,
     })
     const purged = []
@@ -464,6 +467,15 @@ export function apply(ctx, config = {}) {
           ids: purged.map(entry => entry.id),
           idleMs: Object.fromEntries(purged.map(entry => [entry.id, entry.idleMs])),
         }, 'controller')
+      }
+      // Finished cards age on the same clock, but through an explicit call: a
+      // board save must never drop cards as a side effect of a move or a comment.
+      if (kanbanAgent) {
+        try {
+          await kanbanCall('kanban_sweep_cards', {}, kanbanAgent)
+        } catch (error) {
+          company.logEvent('kanban/failed', { reason: 'sweep', error: String(error?.message ?? error) }, 'director')
+        }
       }
     } finally {
       // The clock must move even when one card failed, otherwise the throttle
@@ -584,6 +596,34 @@ export function apply(ctx, config = {}) {
     const task = worker.taskId ? company.getTask(worker.taskId) : null
     if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
   })
+
+  // Not every host emits `subagent/progress`, so a running worker can look
+  // dead while it is simply thinking. One slow ticker proves liveness: it
+  // renews the company heartbeat (which keeps the slot from being reconciled
+  // away) and moves the card's clock, so the board shows an agent at work
+  // instead of a card that went quiet. Sixty seconds is slow enough to cost
+  // nothing and fast enough that a card never reads as stale.
+  const livenessTick = setInterval(() => {
+    // A card that is no longer running must not keep a slot, whatever the
+    // worker registry says: finish, cancel and requeue all release here.
+    company.releaseClosedWorkers()
+    for (const worker of company.workers.active) {
+      if (!worker?.taskId) continue
+      // A registry restored from disk describes children of an earlier host
+      // process; only a real progress event may revive one (see Company.init).
+      if (worker.adopted) continue
+      company.heartbeat(worker.id)
+      company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+      const task = company.getTask(worker.taskId)
+      if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+    }
+    // Children that died without an end event are reclaimed by their heartbeat.
+    company.reconcileWorkers()
+  }, 60 * 1000)
+  livenessTick.unref?.()
+  const stopTicker = () => clearInterval(livenessTick)
+  ctx.on('dispose', stopTicker)
+  ctx.effect(() => stopTicker)
 
   ctx.on('subagent/end', info => {
     const worker = workerForEvent(info)
@@ -825,13 +865,77 @@ export function apply(ctx, config = {}) {
   }
 
   /**
+   * Resolve a card that is waiting in Review from its own report.
+   *
+   * A card outside the stage machine reaches Review when its worker reports and
+   * stays there until the CEO reads it. That makes an autonomous company depend
+   * on a turn it should not need: the report already carries the verdict line,
+   * so the same evidence the flow reads decides the card. The decision itself is
+   * pure (see evidenceDecision); this adapter only writes it to the card and the
+   * board.
+   */
+  async function resolveReviewEvidence(task, parent) {
+    const decision = evidenceDecision(task)
+    if (!decision) return
+    // The receipt names the gate, not the worker: the worker reported, this
+    // decides, and a later reader must be able to tell the two apart.
+    const receipt = {
+      from: 'REVIEW_REQUIRED',
+      to: decision.status === 'COMPLETED' || decision.status === 'BLOCKED' ? null : decision.stage ?? decision.status,
+      actor: 'evidence-gate',
+      verdict: null,
+      decision: decision.status === 'COMPLETED' ? 'completed'
+        : decision.status === 'BLOCKED' ? 'blocked'
+          : decision.status === 'QUEUED' ? 'advanced' : 'held',
+      reason: decision.reason,
+    }
+    if (decision.status === 'QUEUED') {
+      // The flow's own step supplied the repair stage and the round, so the
+      // gate hands the card back exactly as the plan-driven path would.
+      const flow = task.flow ?? {}
+      company.updateTask(task.id, {
+        status: 'QUEUED',
+        blocker: null,
+        subject: stageSubject(task.subject, decision.stage, decision.round),
+        brief: stageBrief(task, { action: 'spawn', stage: decision.stage, round: decision.round }, decision.findings ?? []),
+        findings: decision.findings ?? [],
+        report: null,
+        // No `enabled` is written: this card still has no stage machine, and
+        // the gate is what decides its next report too.
+        flow: {
+          ...flow,
+          stage: decision.stage,
+          round: decision.round,
+          history: [...(Array.isArray(flow.history) ? flow.history : []), { stage: decision.stage, verdict: 'fail', action: 'spawn', findings: decision.findings ?? [], at: new Date().toISOString() }].slice(-10),
+        },
+        transitions: () => receipt,
+      }, 'evidence-gate')
+    } else {
+      company.updateTask(task.id, {
+        status: decision.status,
+        blocker: decision.status === 'REVIEW_REQUIRED' ? decision.reason : null,
+        ...(decision.prUrl ? { prUrl: decision.prUrl } : {}),
+        transitions: () => receipt,
+      }, 'evidence-gate')
+    }
+    company.logEvent('flow/evidence-gate', { taskId: task.id, status: decision.status, reason: decision.reason }, 'evidence-gate')
+    void syncKanban(company.getTask(task.id), parent, 'evidence-gate')
+  }
+
+  /**
    * One card walks the company flow: implement -> verify -> review. A failing
    * stage sends the same card back for repair, and the report's verdict line is
    * the only thing that decides it. Every step is mirrored on the board.
    */
   async function advanceFlow(task, report, parent, worker) {
-    if (!task || !parent || task.flow?.enabled !== true) return
+    if (!task || !parent) return
     if (company.config.flow?.enabled === false || company.config.flow?.autoAdvance === false) return
+    // A card without a stage machine is resolved from its report here; leaving
+    // it in Review is the stall the gate exists to remove.
+    if (task.flow?.enabled !== true) {
+      await resolveReviewEvidence(task, parent)
+      return
+    }
     const flow = flowOf(task)
     // One report advances one stage, once. The card records the worker that was
     // spawned for the current stage, so a repeated end event for the same worker
@@ -1420,6 +1524,9 @@ export function apply(ctx, config = {}) {
           continue
         }
         const result = await startWorker(exec.agent, task, agent, exec.signal)
+        // A card that was queued in Todo must move to In Progress the moment
+        // the pump starts it; the spawn-time sync saw it as pending.
+        if (!result.queued) void syncKanban(company.getTask(task.id), exec.agent, 'pump')
         started.push(result.queued ? { taskId: task.id, queued: true, reason: result.reason } : { taskId: task.id, childId: result.childId })
         if (result.claimDenied) break
       }
@@ -1527,6 +1634,20 @@ export function apply(ctx, config = {}) {
     },
   }))
 
+  /**
+   * The company settings as the owner should read them: the stored shape plus
+   * the effective `retentionHours`, with `retention.terminalAfterMs` reporting
+   * the window the sweep actually uses so the two can never disagree.
+   */
+  function configView(config = company.config) {
+    const hours = retentionHoursFrom(config)
+    return {
+      ...config,
+      retentionHours: hours,
+      retention: { ...config.retention, terminalAfterMs: terminalAfterMsFrom(config) },
+    }
+  }
+
   disposers.push(tool({
     name: 'director_config',
     description: 'Read or change company settings: worker limit, queue policy, merge policy, free-only mode, subagent provider, timeouts, GitHub and reviewer policy, approvals. Changes persist and apply immediately.',
@@ -1544,8 +1665,17 @@ export function apply(ctx, config = {}) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
     },
     async execute(args) {
-      if (args.action === 'get') return company.config
-      return { config: company.updateConfig(args.patch ?? {}, 'ceo'), slots: company.availableSlots() }
+      if (args.action === 'get') return configView()
+      const patch = { ...(args.patch ?? {}) }
+      // `retentionHours` is the owner-facing name and the retention block is
+      // where the config merge persists it. An unsupported value falls back to
+      // the default here too, so a set never stores a window the sweep would
+      // silently reject.
+      if (Object.hasOwn(patch, 'retentionHours')) {
+        patch.retention = { ...(patch.retention ?? {}), hours: retentionHoursFrom({ retentionHours: patch.retentionHours }) }
+        delete patch.retentionHours
+      }
+      return { config: configView(company.updateConfig(patch, 'ceo')), slots: company.availableSlots() }
     },
   }))
 
@@ -1578,12 +1708,13 @@ export function apply(ctx, config = {}) {
 
   disposers.push(tool({
     name: 'director_kanban',
-    description: 'Work with the workspace kanban board: read the board, create the Director columns, or mirror tasks onto it. Every task Director starts is mirrored automatically unless kanban.enabled is false.',
+    description: 'Work with the workspace kanban board: read the board, create the Director columns, mirror tasks onto it, get a compact summary for agents, or move one card. `summary` returns counts and short card lines without notes; `move` moves a task card to its status column in one call. Every task Director starts is mirrored automatically unless kanban.enabled is false.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['board', 'columns', 'sync'] },
-        taskId: { type: 'string', description: 'Mirror one task; omit to mirror every open task.' },
+        action: { type: 'string', enum: ['board', 'columns', 'sync', 'summary', 'move'] },
+        taskId: { type: 'string', description: 'Mirror one task, or the task whose card to move; omit to mirror every open task.' },
+        status: { type: 'string', enum: ['PENDING', 'QUEUED', 'ASSIGNED', 'RUNNING', 'BLOCKED', 'REVIEW_REQUIRED', 'PR_OPEN', 'COMPLETED', 'CANCELLED', 'FAILED'], description: 'The canonical task status whose column receives the card (action move).' },
         limit: { type: 'number', description: 'Maximum tasks to mirror when taskId is omitted (default 20).' },
       },
       required: ['action'],
@@ -1597,6 +1728,14 @@ export function apply(ctx, config = {}) {
       kanbanAgent = exec?.agent ?? kanbanAgent
       rememberBoardAgent(kanbanAgent)
       if (!kanbanAgent) throw new Error('director_kanban requires a live agent context')
+      if (args.action === 'summary') {
+        return summarizeBoard(await kanban.board(true, kanbanAgent), { tasks: company.listTasks() })
+      }
+      if (args.action === 'move') {
+        const task = company.getTask(args.taskId)
+        if (!task) throw new Error(`unknown task "${args.taskId}"`)
+        return kanban.moveTaskCard(task, args.status, kanbanAgent)
+      }
       if (args.action === 'columns') {
         const ids = await kanban.ensureColumns(true, kanbanAgent)
         return { columns: [...ids].map(([title, id]) => ({ title, id })) }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   hostSignal,
   agentForStage,
+  evidenceDecision,
   findingsOf,
   flowOf,
   nextStep,
@@ -257,4 +258,73 @@ test('a spawn is handed a real AbortSignal or nothing at all', () => {
   assert.deepEqual(hostSignal(lookalike, reason => warnings.push(reason)), {})
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /dropped/)
+})
+
+// A Review card is the shape the report handler stores: the report text, the
+// status the worker's end event set, and whatever record the card already had.
+const reviewCard = (patch = {}) => ({
+  status: 'REVIEW_REQUIRED',
+  report: null,
+  description: '',
+  prUrl: null,
+  claimExpires: null,
+  ...patch,
+})
+
+test('a passing Review card with no pull request completes itself', () => {
+  assert.deepEqual(evidenceDecision(reviewCard({ report: PASS })), {
+    status: 'COMPLETED',
+    reason: 'report passed, no PR to review',
+  })
+})
+
+test('a passing card that names a pull request moves to in PR', () => {
+  const url = 'https://github.com/g0GobliN/sutra-orchestra/pull/15'
+  assert.deepEqual(evidenceDecision(reviewCard({ report: `${PASS}\n${url}` })), {
+    status: 'PR_OPEN',
+    reason: 'report passed and names a pull request',
+    prUrl: url,
+  })
+  // The record's own url counts even when the report did not repeat it.
+  assert.deepEqual(evidenceDecision(reviewCard({ report: PASS, prUrl: url })), {
+    status: 'PR_OPEN',
+    reason: 'report passed and names a pull request',
+    prUrl: url,
+  })
+})
+
+test('a failing Review card goes back for repair and counts the round', () => {
+  const decision = evidenceDecision(reviewCard({ report: FAIL }))
+  assert.equal(decision.status, 'QUEUED')
+  assert.equal(decision.stage, 'repair')
+  assert.equal(decision.round, 2)
+  assert.deepEqual(decision.findings, ['a.mjs:12 reads a stale cache', 'b.mjs:4 tests the wrong branch'])
+})
+
+test('a card still failing on its last round stops instead of looping', () => {
+  const decision = evidenceDecision(reviewCard({ report: FAIL, flow: { round: 3, maxRounds: 3 } }))
+  assert.equal(decision.status, 'BLOCKED')
+  assert.match(decision.reason, /still failing after 3 round/)
+})
+
+test('a Review card without a verdict says why it waits', () => {
+  assert.deepEqual(evidenceDecision(reviewCard({ report: 'Looks fine to me.' })), {
+    status: 'REVIEW_REQUIRED',
+    reason: 'no DIRECTOR-VERDICT in the report',
+  })
+})
+
+test('a live worker is never decided for', () => {
+  assert.equal(evidenceDecision(reviewCard({ status: 'RUNNING', report: PASS })), null)
+  assert.equal(evidenceDecision(reviewCard({ status: 'ASSIGNED', report: PASS })), null)
+})
+
+test('an unexpired claim keeps the gate away, an expired one does not', () => {
+  const now = 1_000_000
+  assert.equal(evidenceDecision(reviewCard({ report: PASS, claimExpires: now + 1 }), now), null)
+  assert.equal(evidenceDecision(reviewCard({ report: PASS, claimExpires: now - 1 }), now)?.status, 'COMPLETED')
+})
+
+test('a plan-driven card is left to its stage machine', () => {
+  assert.equal(evidenceDecision(reviewCard({ report: PASS, flow: { enabled: true, stage: 'review' } })), null)
 })
