@@ -718,36 +718,52 @@ export function apply(ctx, config = {}) {
   // change removes.
   // Events that keep the pool honest also run when nothing in the payload names
   // a workspace: a finished child must free its slot and a new agent must be
-  // registered even if the host supplied no folder. An event that cannot reach
-  // a store is parked whole in the hub's undelivered log instead of discarded,
-  // so the next dispatch can replay it once the owner is known.
+  // registered even if the host supplied no folder. So there are two runners and
+  // the difference between them is explicit in the registration, not hidden in a
+  // default argument.
   const LIFECYCLE_EVENTS = new Set(['agent/created', 'agent/disposed', 'subagent/progress', 'subagent/end'])
-  const scopedOn = (event, handler, { needsWorkspace = !LIFECYCLE_EVENTS.has(event) } = {}) => ctx.on(event, (...args) => {
+
+  const park = (event, payload, error) => {
+    hub.parkUndelivered(event, payload)
+    hub.logEvent('event/undelivered', {
+      event,
+      reason: String(error?.message ?? error ?? 'no workspace resolves for this event'),
+      code: isWorkspaceIdentityError(error) ? error.code : null,
+    }, 'plugin')
+  }
+
+  // Always runs. The handler is invoked whether or not a workspace resolves, and
+  // a failure — including one inside a resolved scope — is recorded and parked so
+  // it can be replayed, never rethrown into the host's emitter (a slot would stay
+  // taken and the host would see the failure as its own).
+  const onLifecycle = (event, handler) => ctx.on(event, (...args) => {
     const payload = args[0] ?? {}
     const scope = scopeForInfo(payload)
-    if (scope) return storage.run(scope, () => handler(...args))
-    hub.logEvent('workspace/unresolved', { event, payload: Object.keys(payload) }, 'plugin')
-    if (needsWorkspace) {
-      // Writing task state into a guessed workspace is the defect this change
-      // removes, so the event is kept rather than applied anywhere.
-      hub.parkUndelivered(event, payload)
-      return null
-    }
     try {
-      return handler(...args)
+      return scope ? storage.run(scope, () => handler(...args)) : handler(...args)
     } catch (error) {
-      // A lifecycle handler must never throw back into the host's emitter: the
-      // slot it was meant to free would stay taken. Keep the event and its
-      // failure on record instead, whatever kind of error it was.
-      hub.parkUndelivered(event, payload)
-      hub.logEvent('event/undelivered', {
-        event,
-        reason: String(error?.message ?? error),
-        code: isWorkspaceIdentityError(error) ? error.code : null,
-      }, 'plugin')
+      park(event, payload, error)
       return null
     }
   })
+
+  // Writes task state, so it needs to know where to write. A payload that names
+  // no workspace is parked rather than guessed: writing it into the wrong
+  // workspace is the defect this change removes.
+  const onScoped = (event, handler) => ctx.on(event, (...args) => {
+    const payload = args[0] ?? {}
+    const scope = scopeForInfo(payload)
+    if (!scope) {
+      hub.logEvent('workspace/unresolved', { event, payload: Object.keys(payload) }, 'plugin')
+      park(event, payload, null)
+      return null
+    }
+    return storage.run(scope, () => handler(...args))
+  })
+
+  const scopedOn = (event, handler, { needsWorkspace = !LIFECYCLE_EVENTS.has(event) } = {}) => (
+    needsWorkspace ? onScoped(event, handler) : onLifecycle(event, handler)
+  )
 
   // ------------------------------------------------------------------ prompts
 
