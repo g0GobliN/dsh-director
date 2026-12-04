@@ -298,6 +298,20 @@ export function apply(ctx, config = {}) {
     return storage.run(scope, fn)
   }
 
+  /**
+   * The workspace a tool call or guard belongs to. Every entry point resolves it
+   * here, so a check and the work it guards can never land in two workspaces.
+   */
+  const scopeOfCall = (exec, args) => {
+    const candidate = exec?.agent ?? exec?.session ?? args?.agent ?? null
+    if (typeof candidate === 'string') {
+      const found = candidate ? hub.findBySession(candidate) : null
+      const scoped = found ? hub.get(found) : null
+      if (scoped) return scopeOfCompany(scoped)
+    }
+    return scopeOf(candidate) ?? ambientScope()
+  }
+
   /** The configuration that governs `agent`, or the deployment defaults. */
   const configFor = agent => {
     const scope = scopeOf(agent) ?? ambientScope()
@@ -1604,8 +1618,7 @@ export function apply(ctx, config = {}) {
       async execute(args, exec) {
         // The single chokepoint: every Director tool runs against the store of
         // the workspace its caller belongs to. No scope means no answer.
-        const agent = exec?.agent ?? args?.agent ?? null
-        const scope = scopeOf(agent) ?? ambientScope()
+        const scope = scopeOfCall(exec, args)
         if (!scope) {
           throw new WorkspaceIdentityError(`tool "${name}" needs a resolvable workspace for this session`, { tool: name })
         }
@@ -2124,7 +2137,7 @@ export function apply(ctx, config = {}) {
     if (!command) return undefined
     // The merge allowance is written beside the company store that governs
     // this call, so one workspace can never spend another's allowance.
-    const scoped = (scopeOf(exec?.agent ?? exec?.session ?? null) ?? ambientScope())?.company ?? null
+    const scoped = scopeOfCall(exec, null)?.company ?? null
     const settings = scoped?.config ?? { ...DEFAULT_CONFIG, ...hub.defaults }
     if (/\bgh\s+pr\s+merge\b/.test(command)) {
       if (settings.mergePolicy === 'never') {

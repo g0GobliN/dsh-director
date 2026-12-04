@@ -284,3 +284,15 @@ test('an event that names no workspace is parked whole, not discarded', () => {
   assert.deepEqual(JSON.parse(lines[0]).payload, { id: 'child_lost' })
   assert.equal(JSON.parse(lines[0]).event, 'subagent/end')
 })
+
+test('a directory without workspace.json is never adopted as a workspace', () => {
+  const root = homeRoot('stray')
+  const stray = join(root, 'workspaces', 'ws_stray', 'sessions')
+  mkdirSync(stray, { recursive: true })
+  writeFileSync(join(stray, 'sess-stray.json'), JSON.stringify({ id: 'sess-stray' }), 'utf8')
+
+  const hub = new WorkspaceHub({ root })
+  assert.deepEqual(hub.list(), [])
+  assert.equal(hub.findBySession('sess-stray'), null)
+  assert.equal(existsSync(join(root, 'workspaces', 'ws_stray', 'workspace.json')), false)
+})
