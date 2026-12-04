@@ -690,12 +690,18 @@ export function apply(ctx, config = {}) {
       for (const scoped of hub.list()) {
         if (scoped.workers.active.some(item => item.childId === childId)) return scopeOfCompany(scoped)
       }
+      // A child that has already been released still names its workspace
+      // through the roster record that started it.
+      const rosterScope = scopeOf({ id: childId })
+      if (rosterScope) return rosterScope
     }
     const agent = info?.agent
       ?? (typeof info?.sessionId === 'string' ? ceoBySession.get(info.sessionId) : null)
       ?? (info ? ceoBySession.get(sessionIdOf(info)) : null)
       ?? null
-    return agent ? scopeOf(agent) : null
+    if (agent) return scopeOf(agent)
+    // Nothing named a folder, but a hub with one workspace has only one answer.
+    return soleScope()
   }
 
   /**
@@ -703,13 +709,26 @@ export function apply(ctx, config = {}) {
    * event that resolves to no workspace is logged, not run against a global
    * store: a task from another folder must never be written by this hook.
    */
-  const scopedOn = (event, handler, { needsWorkspace = true } = {}) => ctx.on(event, (...args) => {
+  // Lifecycle events that keep the pool honest (a finished child must free its
+  // slot, a disposed agent must leave the roster) are declared `needsWorkspace:
+  // false`: they run even when the event carries nothing that names a
+  // workspace, and a handler that still cannot reach a store records the miss
+  // instead of throwing away the event. Everything that writes task state stays
+  // scoped, because writing it into the wrong workspace is the defect this
+  // change removes.
+  const LIFECYCLE_EVENTS = new Set(['agent/disposed', 'subagent/progress', 'subagent/end'])
+  const scopedOn = (event, handler, { needsWorkspace = !LIFECYCLE_EVENTS.has(event) } = {}) => ctx.on(event, (...args) => {
     const scope = scopeForInfo(args[0] ?? {})
-    if (!scope) {
-      hub.logEvent('workspace/unresolved', { event }, 'plugin')
-      return needsWorkspace ? undefined : handler(...args)
+    if (scope) return storage.run(scope, () => handler(...args))
+    hub.logEvent('workspace/unresolved', { event, payload: Object.keys(args[0] ?? {}) }, 'plugin')
+    if (needsWorkspace) return undefined
+    try {
+      return handler(...args)
+    } catch (error) {
+      if (!isWorkspaceIdentityError(error)) throw error
+      hub.logEvent('event/undelivered', { event, reason: String(error.message ?? error) }, 'plugin')
+      return undefined
     }
-    return storage.run(scope, () => handler(...args))
   })
 
   // ------------------------------------------------------------------ prompts
