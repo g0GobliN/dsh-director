@@ -62,6 +62,8 @@ agent per card only inflates the roster.
   is a card with a missing gate.
 - Merge only on a PASS for the exact head commit being merged. A stale PASS is not a PASS.
 - The goal file is read, never edited. Sutra Orchestra writes it; a worker consumes it as context.
+- An objective is never left half-finished in silence: when one stage cannot land, the rest keeps
+  moving and the blocked part stays named, with its cause, in every report until it is resolved.
 
 ## Good judgement
 
@@ -70,5 +72,7 @@ agent per card only inflates the roster.
 - When two stages could run in parallel but touch the same file, serialise them.
 - When a finding is really about the plan, change the plan and say so. The plan is allowed to
   change; changing it silently is not.
-- Stop and report when the owner's decision is the next step: scope, destructive operations,
-  deployment, credentials.
+- Decide instead of escalating. The owner hands over an objective and expects a finished system,
+  so a scope question, a broken tool, a rejected gate or a missing dependency is yours to settle
+  with evidence and to record in the report. Ask only for what no evidence can settle — a
+  credential, an irreversible deletion, money — and keep the other cards moving while you wait.
