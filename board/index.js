@@ -1564,12 +1564,23 @@ export function apply(ctx) {
           saved = false
         }
         if (!saved) {
-          if (beatId) {
-            const line = board.activities.findIndex((ev) => ev && ev.id === beatId)
-            if (line >= 0) board.activities.splice(line, 1)
-            // Write the rollback too: leaving the line in the file while memory drops
-            // it would make the drawer disagree with the next load.
-            try { await save(workspace, session) } catch { /* the refusal below stands */ }
+          // The file is the truth after a refused write, so read it back instead
+          // of writing a rollback: a second write can itself fail, and then the
+          // drawer, this call and the next load would each believe something
+          // different. Nothing this call wrote survives the reload.
+          try {
+            const fs = getFs()
+            const target = await targetOf(workspace)
+            if (!fs || !target) throw new Error('no board file to read back')
+            const fresh = JSON.parse(await fs.readText(target))
+            if (Array.isArray(fresh.cards)) board.cards = fresh.cards
+            if (Array.isArray(fresh.columns)) board.columns = fresh.columns
+            if (fresh.labels && typeof fresh.labels === 'object') board.labels = fresh.labels
+            if (Array.isArray(fresh.activities)) board.activities = fresh.activities
+            if (fresh.settings && typeof fresh.settings === 'object') board.settings = fresh.settings
+          } catch {
+            card.lastHeartbeatAt = previousHeartbeatAt
+            card.claimExpiresAt = previousClaimExpiresAt
           }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }
