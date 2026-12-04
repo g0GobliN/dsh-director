@@ -273,3 +273,14 @@ test('the shared roster stays coherent when two workspaces touch it', () => {
   assert.equal(b.getAgent('temp-worker'), null, 'a deletion is not resurrected by the other cache')
   assert.equal(existsSync(join(root, 'agents', 'temp-worker.json')), false)
 })
+
+test('an event that names no workspace is parked whole, not discarded', () => {
+  const root = homeRoot('parked')
+  const hub = new WorkspaceHub({ root })
+  hub.parkUndelivered('subagent/end', { id: 'child_lost' })
+
+  const lines = readFileSync(join(root, 'undelivered', 'events.jsonl'), 'utf8').trim().split('\n')
+  assert.equal(lines.length, 1)
+  assert.deepEqual(JSON.parse(lines[0]).payload, { id: 'child_lost' })
+  assert.equal(JSON.parse(lines[0]).event, 'subagent/end')
+})

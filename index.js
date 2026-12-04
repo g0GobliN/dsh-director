@@ -716,18 +716,30 @@ export function apply(ctx, config = {}) {
   // instead of throwing away the event. Everything that writes task state stays
   // scoped, because writing it into the wrong workspace is the defect this
   // change removes.
-  const LIFECYCLE_EVENTS = new Set(['agent/disposed', 'subagent/progress', 'subagent/end'])
+  // Events that keep the pool honest also run when nothing in the payload names
+  // a workspace: a finished child must free its slot and a new agent must be
+  // registered even if the host supplied no folder. An event that cannot reach
+  // a store is parked whole in the hub's undelivered log instead of discarded,
+  // so the next dispatch can replay it once the owner is known.
+  const LIFECYCLE_EVENTS = new Set(['agent/created', 'agent/disposed', 'subagent/progress', 'subagent/end'])
   const scopedOn = (event, handler, { needsWorkspace = !LIFECYCLE_EVENTS.has(event) } = {}) => ctx.on(event, (...args) => {
-    const scope = scopeForInfo(args[0] ?? {})
+    const payload = args[0] ?? {}
+    const scope = scopeForInfo(payload)
     if (scope) return storage.run(scope, () => handler(...args))
-    hub.logEvent('workspace/unresolved', { event, payload: Object.keys(args[0] ?? {}) }, 'plugin')
-    if (needsWorkspace) return undefined
+    hub.logEvent('workspace/unresolved', { event, payload: Object.keys(payload) }, 'plugin')
+    if (needsWorkspace) {
+      // Writing task state into a guessed workspace is the defect this change
+      // removes, so the event is kept rather than applied anywhere.
+      hub.parkUndelivered(event, payload)
+      return null
+    }
     try {
       return handler(...args)
     } catch (error) {
       if (!isWorkspaceIdentityError(error)) throw error
-      hub.logEvent('event/undelivered', { event, reason: String(error.message ?? error) }, 'plugin')
-      return undefined
+      hub.parkUndelivered(event, payload)
+      hub.logEvent('event/parked', { event, reason: String(error.message ?? error) }, 'plugin')
+      return null
     }
   })
 
