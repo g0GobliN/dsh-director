@@ -736,9 +736,15 @@ export function apply(ctx, config = {}) {
     try {
       return handler(...args)
     } catch (error) {
-      if (!isWorkspaceIdentityError(error)) throw error
+      // A lifecycle handler must never throw back into the host's emitter: the
+      // slot it was meant to free would stay taken. Keep the event and its
+      // failure on record instead, whatever kind of error it was.
       hub.parkUndelivered(event, payload)
-      hub.logEvent('event/parked', { event, reason: String(error.message ?? error) }, 'plugin')
+      hub.logEvent('event/undelivered', {
+        event,
+        reason: String(error?.message ?? error),
+        code: isWorkspaceIdentityError(error) ? error.code : null,
+      }, 'plugin')
       return null
     }
   })
