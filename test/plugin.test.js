@@ -269,17 +269,23 @@ test('the guard denies raw spawn tools while the pool is enforced', () => {
 
 test('a merge needs the single-use allowance the executor wrote, and never runs under a "never" policy', async () => {
   const { state, home } = harness()
-  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab' } }
+  // A merge is judged in the workspace of the session that runs it, so the
+  // fixture binds one; an unbound shell can spend no allowance at all.
+  const agent = sessionAgent('session-merge-allowance')
+  const pinned = 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab'
+  const merge = { name: 'bash', agent, arguments: { command: pinned } }
+
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_WORKSPACE_UNRESOLVED')
 
   const denied = state.guard(merge)
   assert.equal(denied.info.code, 'DIRECTOR_MERGE_ALLOWANCE')
   assert.match(denied.reason, /no merge allowance for PR 42/)
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
+  assert.equal(state.guard({ name: 'bash', agent, arguments: { command: 'gh pr view 42' } }), undefined)
 
   const written = allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
   assert.equal(written.ok, true)
   // Without the pin the guard refuses even with a valid token on disk.
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
+  assert.equal(state.guard({ name: 'bash', agent, arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
   assert.equal(state.guard(merge), undefined)
   // The allowance is spent by the merge it was written for.
   assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_ALLOWANCE')

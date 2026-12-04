@@ -248,10 +248,35 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // A workspace that is the only one the hub knows is not a guess: a call that
+  // names no folder can only mean that workspace, and there is nothing else it
+  // could write to. As soon as a second workspace exists this answers null and
+  // the caller fails closed again.
+  const soleNoted = new Set()
+  const soleScope = () => {
+    let all
+    try {
+      all = hub.list()
+    } catch {
+      return null
+    }
+    if (all.length !== 1) return null
+    const scope = scopeOfCompany(all[0])
+    if (!soleNoted.has(scope.workspace.workspaceId)) {
+      soleNoted.add(scope.workspace.workspaceId)
+      hub.logEvent(
+        'scope/sole-workspace',
+        { workspaceId: scope.workspace.workspaceId, reason: 'the caller named no folder and this is the only workspace the hub knows' },
+        'plugin',
+      )
+    }
+    return scope
+  }
+
   /** The scope object every scoped call runs inside. */
   const scopeOf = agent => {
     const workspace = workspaceOf(agent)
-    if (!workspace) return null
+    if (!workspace) return soleScope()
     return { workspace, company: hub.get(workspace) }
   }
 
@@ -993,9 +1018,11 @@ export function apply(ctx, config = {}) {
     const parent = ceoBySession.get(sessionId) ?? null
     if (!parent || !agent) return
     try {
-      const outcome = await startWorker(parent, task, agent, new AbortController().signal)
+      await startWorker(parent, task, agent, new AbortController().signal)
     } catch (error) {
-      // The next CEO turn can retry; the task keeps its blocker.
+      // The next CEO turn can retry; the task keeps its blocker, and the reason
+      // is recorded so a stuck queue is diagnosable rather than silent.
+      company.logEvent('pump/failed', { sessionId, taskId: task.id, error: String(error?.message ?? error) }, 'controller')
     }
   }
 
@@ -2042,7 +2069,14 @@ export function apply(ctx, config = {}) {
           info: { code: 'DIRECTOR_MERGE_POLICY' },
         }
       }
-      const taken = claimAllowance({ dir: scoped?.dir.root ?? hub.root, command })
+      if (!scoped) {
+        return {
+          reason:
+            'Director cannot tell which workspace this merge belongs to, so it will not spend any merge allowance. Run the merge from a session bound to the repository.',
+          info: { code: 'DIRECTOR_WORKSPACE_UNRESOLVED' },
+        }
+      }
+      const taken = claimAllowance({ dir: scoped.dir.root, command })
       if (!taken.ok) {
         return { reason: taken.reason, info: { code: 'DIRECTOR_MERGE_ALLOWANCE' } }
       }
