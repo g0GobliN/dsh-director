@@ -640,9 +640,20 @@ export function apply(ctx, config = {}) {
     improvers.set(scoped.workspace.id, created)
     return created
   }
+  // The ticker and the review clock reach the improver without an agent, so the
+  // proxy answers from the sole workspace when the hub knows exactly one and
+  // still refuses a genuinely ambiguous call.
+  const soleCompany = () => {
+    try {
+      const all = hub.list()
+      return all.length === 1 ? all[0] : null
+    } catch {
+      return null
+    }
+  }
   const improver = new Proxy({}, {
     get(_target, property) {
-      const scoped = storage.getStore()?.company ?? null
+      const scoped = storage.getStore()?.company ?? soleCompany()
       if (!scoped) {
         throw new WorkspaceIdentityError('improvements need a workspace context', { property: String(property) })
       }
@@ -2400,16 +2411,32 @@ export function apply(ctx, config = {}) {
         // A failed tool disposal must not block plugin unload.
       }
     }
-    company.logEvent('plugin/unloaded', {}, 'plugin')
+    // The disposer runs with no agent, so each workspace logs its own unload;
+    // a single scoped call would throw once the hub knows two workspaces.
+    for (const scoped of hub.list()) {
+      try {
+        storage.run(scopeOfCompany(scoped), () => scoped.logEvent('plugin/unloaded', {}, 'plugin'))
+      } catch {
+        // A workspace that cannot be scoped must not block the unload.
+      }
+    }
   }, 'dsh-director: tools')
 
   // Start the retirement clock with the plugin. No agent context exists at
   // startup, so a mirrored card is only deleted once a later pump/status
   // supplies one; the record is still purged now, and the sweep is not
   // repeated thanks to the persisted clock.
-  for (const scoped of hub.list()) {
-    storage.run(scopeOfCompany(scoped), () => { void sweepTasks('startup') })
-  }
+  // The sweep is async: it must settle inside its own scope, otherwise every
+  // company.* access after the first await escapes the workspace context.
+  void (async () => {
+    for (const scoped of hub.list()) {
+      try {
+        await storage.run(scopeOfCompany(scoped), () => sweepTasks('startup'))
+      } catch (error) {
+        scoped.logEvent('purge/failed', { reason: 'startup', error: String(error?.message ?? error) }, 'plugin')
+      }
+    }
+  })()
 
   return {
     company,

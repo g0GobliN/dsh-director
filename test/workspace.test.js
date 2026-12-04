@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -96,4 +96,10 @@ test('the error code is what callers branch on', () => {
   assert.equal(error.code, WORKSPACE_IDENTITY_ERROR)
   assert.equal(error.name, 'WorkspaceIdentityError')
   assert.deepEqual(error.details, { sessionId: 's' })
+})
+
+test('a file is not a workspace: the root must be a folder', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'director-file-root-')), 'notes.txt')
+  writeFileSync(file, 'not a folder\n')
+  assert.throws(() => canonicalRoot(file), error => error.code === 'workspace-unresolved' && /must be a folder/.test(error.message))
 })

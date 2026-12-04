@@ -211,3 +211,65 @@ test('a record that names two repositories is quarantined, never guessed', () =>
   assert.ok(existsSync(join(root, 'tasks', 'task_two.json')), 'the original is left in place')
   assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /names 2 repositories/)
 })
+
+test('a migrated task stays readable through the workspace that received it', () => {
+  const root = homeRoot('readable')
+  const only = folder('readable')
+  // The legacy record predates workspace identity, so it carries no owner and
+  // the store that receives it has to adopt it; hiding it would empty the
+  // board on upgrade while the file sat on disk.
+  writeJson(join(root, 'tasks', 'task_legacy.json'), {
+    id: 'task_legacy',
+    subject: 'A task from before this change',
+    status: 'PENDING',
+    note: `Repo ${only}`,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  })
+
+  const hub = new WorkspaceHub({ root })
+  hub.migrate({ snapshot: false })
+  const company = hub.get(workspaceFor(only))
+
+  const task = company.getTask('task_legacy')
+  assert.ok(task, 'the migrated task is visible')
+  assert.equal(task.workspaceId, workspaceId(only), 'the store stamped its owner')
+  assert.deepEqual(company.listTasks().map(entry => entry.id), ['task_legacy'])
+  company.updateTask('task_legacy', { status: 'QUEUED' })
+  assert.equal(company.getTask('task_legacy').status, 'QUEUED')
+  // A record with no priority and no timestamp still sorts and dispatches.
+  assert.equal(company.nextQueued()?.id, 'task_legacy', 'and it can be dispatched')
+})
+
+test('re-opening a workspace never overwrites a setting the owner changed', () => {
+  const root = homeRoot('reseed')
+  const only = folder('reseed')
+  const scope = workspaceFor(only)
+  writeJson(join(root, 'company.json'), { maxWorkers: 3 })
+
+  const first = new WorkspaceHub({ root })
+  assert.equal(first.get(scope).config.maxWorkers, 3, 'the root file seeds a new workspace')
+  first.get(scope).updateConfig({ maxWorkers: 1 }, 'owner')
+
+  const reopened = new WorkspaceHub({ root, defaults: { maxWorkers: 4 } })
+  assert.equal(reopened.get(scope).config.maxWorkers, 1, 'an owner setting outlives the seed')
+})
+
+test('the shared roster stays coherent when two workspaces touch it', () => {
+  const root = homeRoot('roster')
+  const one = folder('roster-one')
+  const two = folder('roster-two')
+  const hub = new WorkspaceHub({ root })
+  const a = hub.get(workspaceFor(one))
+  const b = hub.get(workspaceFor(two))
+
+  a.createAgent({ id: 'temp-worker', name: 'QA Temp', role: 'coder', department: 'Engineering' })
+  assert.ok(b.getAgent('temp-worker'), 'a specialist created in one workspace is visible in the other')
+  assert.ok(hub.global().getAgent('temp-worker'), 'and in the shared roster')
+
+  a.updateAgent('temp-worker', { name: 'Renamed' })
+  assert.equal(b.getAgent('temp-worker').name, 'Renamed', 'an update is not masked by a stale cache')
+
+  a.deleteAgent('temp-worker')
+  assert.equal(b.getAgent('temp-worker'), null, 'a deletion is not resurrected by the other cache')
+  assert.equal(existsSync(join(root, 'agents', 'temp-worker.json')), false)
+})
