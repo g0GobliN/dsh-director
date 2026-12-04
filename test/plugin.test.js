@@ -12,6 +12,7 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { createCompany, writeJson } from '../lib/core.js'
 import { allowMerge, claimAllowance, claimFile } from '../lib/release.js'
+import { canonicalRoot, workspaceId } from '../lib/workspace.js'
 
 const homes = []
 after(() => {
@@ -139,6 +140,8 @@ function harness(options = {}) {
       },
     },
   }
+  harnessWorkspace = workspace
+  state.defaultAgent = { id: 'agent-harness-tool', session: { id: 'session-harness-tool' }, cwd: workspace }
   apply(ctx, { home, ...options })
   // apply() seeds the roster too; prove it did not overwrite the pinned cwd,
   // otherwise the leak this file guards against would silently come back.
@@ -146,10 +149,16 @@ function harness(options = {}) {
     if (!pinned.includes(agent.id)) continue
     assert.equal(agent.cwd, workspace, `agent ${agent.id} must keep its workspace after apply()`)
   }
-  return { ctx, state, home, workspace }
+  // Execution state lives under workspaces/<id>/ now; `home` is what the store
+  // calls its root, so a test reads the same paths the plugin writes.
+  const storeHome = join(canonicalRoot(home), 'workspaces', workspaceId(canonicalRoot(workspace)))
+  return { ctx, state, home: storeHome, rootHome: home, workspace }
 }
 
-const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
+// Every fake agent belongs to the harness workspace: a session without a cwd
+// is not resolvable to a workspace, and the plugin now refuses to guess.
+let harnessWorkspace = null
+const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id }, cwd: harnessWorkspace })
 
 function boardEnvelope(kanban, extra = {}) {
   return {
@@ -197,7 +206,12 @@ function respond(name, args, kanban) {
 function toolOf(state, name) {
   const definition = state.tools.find(item => item.name === name)
   assert.ok(definition, `tool ${name} is registered`)
-  return definition
+  // The host always hands a tool the agent it was called for; this harness says
+  // which workspace that agent belongs to, so the tool has a scope to run in.
+  return {
+    ...definition,
+    execute: (args, exec) => definition.execute(args, exec?.agent ? exec : { ...(exec ?? {}), agent: state.defaultAgent }),
+  }
 }
 
 test('the plugin registers its tools, prompt section, events and HTTP route', () => {
@@ -860,11 +874,10 @@ async function waitFor(taskNow, predicate, label) {
 const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.stage === name
 
 test('a PASS that names the command it ran advances the card and records the evidence', async () => {
-  const { state, home } = harness()
-  const workspace = join(home, 'workspace')
+  const { state, workspace } = harness()
   const spawn = toolOf(state, 'director_spawn')
   // The CEO's workspace is where the worker runs; it is not the company home.
-  const agent = { ...sessionAgent('session-evidence-pass'), cwd: workspace }
+  const agent = sessionAgent('session-evidence-pass')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
@@ -899,10 +912,9 @@ test('a PASS with no command that ran holds the card and names the stage', async
 })
 
 test('a PASS whose evidence block cannot be read holds the card and names the line', async () => {
-  const { state, home } = harness()
-  const workspace = join(home, 'workspace')
+  const { state, workspace } = harness()
   const spawn = toolOf(state, 'director_spawn')
-  const agent = { ...sessionAgent('session-evidence-malformed'), cwd: workspace }
+  const agent = sessionAgent('session-evidence-malformed')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // One readable bullet does not make a half-unreadable block evidence.

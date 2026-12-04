@@ -4,9 +4,12 @@
  * the HTTP surface used by the Company Control Center.
  */
 import { randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { createCompany } from './lib/core.js'
+import { DEFAULT_CONFIG, resolveHome } from './lib/core.js'
+import { WorkspaceHub, createCompanyFacade } from './lib/hub.js'
+import { repositoryRootOf, WorkspaceIdentityError } from './lib/workspace.js'
 import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
 import { jsonSafe } from './lib/json.js'
 import { createImprover } from './lib/improve.js'
@@ -167,26 +170,103 @@ async function readBody(req, limit = 1_000_000) {
 }
 
 export function apply(ctx, config = {}) {
-  const company = createCompany({ home: config.home })
+  // One company store per workspace, one global specialist roster. The legacy
+  // single store is partitioned once before anything reads it, so an upgrade
+  // never loses the company's history (see lib/hub.js).
+  const registry = (() => {
+    try {
+      return ctx.get?.('workspaceRegistry') ?? null
+    } catch {
+      return null
+    }
+  })()
+  const hub = new WorkspaceHub({ root: resolveHome(config.home), registry })
+  try {
+    hub.migrate()
+  } catch (error) {
+    hub.logEvent('migration/failed', { error: String(error?.message ?? error) }, 'plugin')
+  }
+  // `company` is a facade over the store of the workspace this call belongs to.
+  // Every tool handler, hook and ticker runs inside `storage.run(scope, ...)`,
+  // so the existing call sites keep working while a store never answers for a
+  // folder it does not own. Outside a scope, only the global roster is readable.
+  const storage = new AsyncLocalStorage()
+  const company = createCompanyFacade({ hub, storage })
   // Resolved once through the declared injection; guards and workers both need it.
   const subagents = ctx.subagents
   // Bundle config may pin defaults (for example `enforceGlobalSpawn: false` in a
-  // restricted profile). Only keys the company already knows are accepted.
+  // restricted profile). Only keys the company already knows are accepted, and
+  // they seed every workspace the hub opens.
   const overrides = Object.fromEntries(
-    Object.entries(config).filter(([key]) => key !== 'home' && Object.hasOwn(company.config, key)),
+    Object.entries(config).filter(([key]) => key !== 'home' && Object.hasOwn(DEFAULT_CONFIG, key)),
   )
-  if (Object.keys(overrides).length > 0) {
-    try {
-      company.updateConfig(overrides, 'plugin')
-    } catch {
-      // An invalid pinned value must not stop the plugin from loading; the
-      // persisted configuration stays authoritative.
-    }
-  }
+  if (Object.keys(overrides).length > 0) hub.defaults = { ...hub.defaults, ...overrides }
   const ceoBySession = new Map()
   const ceoAgent = () => company.getAgent('ceo')
 
-  company.logEvent('plugin/loaded', { home: company.home, maxWorkers: company.config.maxWorkers }, 'plugin')
+  /** Resolve the workspace a live agent belongs to, or null when it cannot be. */
+  const workspaceOf = agent => {
+    if (!agent) return null
+    try {
+      return hub.resolve({ cwd: agent.cwd ?? null, sessionId: sessionIdOf(agent) })
+    } catch {
+      return null
+    }
+  }
+
+  /** The scope object every scoped call runs inside. */
+  const scopeOf = agent => {
+    const workspace = workspaceOf(agent)
+    if (!workspace) return null
+    return { workspace, company: hub.get(workspace) }
+  }
+
+  const scopeOfCompany = scoped => ({
+    workspace: {
+      workspaceId: scoped.workspace.id,
+      workspaceRoot: scoped.workspace.root,
+      repositoryRoot: scoped.workspace.repositoryRoot,
+    },
+    company: scoped,
+  })
+
+  /** Run `fn` against the workspace of `agent`; fail closed when there is none. */
+  const runScoped = (agent, fn) => {
+    const scope = scopeOf(agent)
+    if (!scope) {
+      throw new WorkspaceIdentityError('no workspace could be resolved for this agent', { agentId: agent?.id ?? null })
+    }
+    return storage.run(scope, fn)
+  }
+
+  /** The configuration that governs `agent`, or the deployment defaults. */
+  const configFor = agent => {
+    const scope = scopeOf(agent) ?? ambientScope()
+    return scope ? scope.company.config : { ...DEFAULT_CONFIG, ...hub.defaults }
+  }
+
+  /**
+   * The workspace a call belongs to when the caller does not name one: the last
+   * board agent, then any known session, and only when the deployment has exactly
+   * one workspace. Two or more workspaces and no context is ambiguous, so the
+   * call fails closed rather than reading someone else's store.
+   */
+  const ambientScope = () => {
+    if (kanbanAgent) {
+      const resolved = scopeOf(kanbanAgent)
+      if (resolved) return resolved
+    }
+    for (const agent of ceoBySession.values()) {
+      const resolved = scopeOf(agent)
+      if (resolved) return resolved
+    }
+    const all = hub.list()
+    return all.length === 1 ? scopeOfCompany(all[0]) : null
+  }
+
+  // Before any workspace exists there is no scoped config to read; the event
+  // records the deployment default, not a workspace's override.
+  hub.logEvent('plugin/loaded', { root: hub.root, maxWorkers: ({ ...DEFAULT_CONFIG, ...hub.defaults }).maxWorkers }, 'plugin')
 
   // ------------------------------------------------------- kanban projection
 
@@ -283,11 +363,15 @@ export function apply(ctx, config = {}) {
       return { text: textOf(first?.content) }
     }
   }
+  // The bridge outlives any one workspace; its static options come from the
+  // deployment defaults, and every card it touches is read inside the scope of
+  // the call that triggered the sync.
+  const bridgeDefaults = { ...DEFAULT_CONFIG, ...hub.defaults }
   const kanban = createKanbanBridge({
     options: {
-      boardTitle: company.config.kanban?.boardTitle ?? 'Director',
-      cacheMs: company.config.kanban?.cacheMs ?? 60_000,
-      comments: company.config.kanban?.syncComments !== false,
+      boardTitle: bridgeDefaults.kanban?.boardTitle ?? 'Director',
+      cacheMs: bridgeDefaults.kanban?.cacheMs ?? 60_000,
+      comments: bridgeDefaults.kanban?.syncComments !== false,
       // A task whose mirror stays broken must be visible on the Director board,
       // not only in an event stream.
       onTerminalFailure: (taskId, reason) => {
@@ -487,7 +571,26 @@ export function apply(ctx, config = {}) {
 
   // ---------------------------------------------------- self-improvement loop
 
-  const improver = createImprover({ home: company.home, company, config: () => company.config })
+  // Improvements are execution state, so each workspace keeps its own file and
+  // the facade picks the improver of the workspace this call belongs to.
+  const improvers = new Map()
+  const improverFor = scoped => {
+    const existing = improvers.get(scoped.workspace.id)
+    if (existing) return existing
+    const created = createImprover({ home: scoped.dir.root, company: scoped, config: () => scoped.config })
+    improvers.set(scoped.workspace.id, created)
+    return created
+  }
+  const improver = new Proxy({}, {
+    get(_target, property) {
+      const scoped = storage.getStore()?.company ?? null
+      if (!scoped) {
+        throw new WorkspaceIdentityError('improvements need a workspace context', { property: String(property) })
+      }
+      const value = improverFor(scoped)[property]
+      return typeof value === 'function' ? value.bind(improverFor(scoped)) : value
+    },
+  })
   let lastReviewAt = 0
 
   /** Review at most once a minute, and always after a failure. */
@@ -510,6 +613,35 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  /** Resolve the scope an event payload belongs to (agent, session or child). */
+  const scopeForInfo = info => {
+    const childId = info?.id ?? info?.childId ?? null
+    if (childId) {
+      for (const scoped of hub.list()) {
+        if (scoped.workers.active.some(item => item.childId === childId)) return scopeOfCompany(scoped)
+      }
+    }
+    const agent = info?.agent
+      ?? (typeof info?.sessionId === 'string' ? ceoBySession.get(info.sessionId) : null)
+      ?? (info ? ceoBySession.get(sessionIdOf(info)) : null)
+      ?? null
+    return agent ? scopeOf(agent) : null
+  }
+
+  /**
+   * Register a host hook inside the workspace of the agent it concerns. An
+   * event that resolves to no workspace is logged, not run against a global
+   * store: a task from another folder must never be written by this hook.
+   */
+  const scopedOn = (event, handler, { needsWorkspace = true } = {}) => ctx.on(event, (...args) => {
+    const scope = scopeForInfo(args[0] ?? {})
+    if (!scope) {
+      hub.logEvent('workspace/unresolved', { event }, 'plugin')
+      return needsWorkspace ? undefined : handler(...args)
+    }
+    return storage.run(scope, () => handler(...args))
+  })
+
   // ------------------------------------------------------------------ prompts
 
   ctx.systemPrompt.section({
@@ -530,13 +662,17 @@ export function apply(ctx, config = {}) {
         root = null
       }
       if (root !== scope) return ''
-      return ceoSection(company, sessionIdOf(scope))
+      const resolved = scopeOf(scope)
+      // A prompt for a folder this hub cannot place must not read another
+      // folder's store: the session gets no CEO section instead.
+      if (!resolved) return ''
+      return storage.run(resolved, () => ceoSection(company, sessionIdOf(scope)))
     },
   })
 
   // -------------------------------------------------------- session bootstrap
 
-  ctx.on('agent/created', ({ agent }) => {
+  scopedOn('agent/created', ({ agent }) => {
     let root = null
     try {
       root = ctx.subagents?.rootOf?.(agent) ?? null
@@ -563,12 +699,12 @@ export function apply(ctx, config = {}) {
     company.logEvent('session/created', { sessionId, agentId: agent.id }, 'ceo')
   })
 
-  ctx.on('agent/disposed', ({ agent }) => {
+  scopedOn('agent/disposed', ({ agent }) => {
     if (!agent) return
     const sessionId = sessionIdOf(agent)
     forgetBoardAgent(agent)
     ceoBySession.delete(sessionId)
-  })
+  }, { needsWorkspace: false })
 
   // --------------------------------------------------------- worker lifecycle
 
@@ -584,7 +720,7 @@ export function apply(ctx, config = {}) {
   // The subagent service exposes no live-session list to a plugin, so a slot
   // is reconciled from its heartbeat (see Company.reconcileWorkers); this
   // listener keeps that heartbeat fresh whenever a host does emit progress.
-  ctx.on('subagent/progress', info => {
+  scopedOn('subagent/progress', info => {
     // Not every host emits progress; when one does, it proves the child is alive.
     const worker = workerForEvent(info)
     if (!worker) return
@@ -604,28 +740,35 @@ export function apply(ctx, config = {}) {
   // instead of a card that went quiet. Sixty seconds is slow enough to cost
   // nothing and fast enough that a card never reads as stale.
   const livenessTick = setInterval(() => {
-    // A card that is no longer running must not keep a slot, whatever the
-    // worker registry says: finish, cancel and requeue all release here.
-    company.releaseClosedWorkers()
-    for (const worker of company.workers.active) {
-      if (!worker?.taskId) continue
-      // A registry restored from disk describes children of an earlier host
-      // process; only a real progress event may revive one (see Company.init).
-      if (worker.adopted) continue
-      company.heartbeat(worker.id)
-      company.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
-      const task = company.getTask(worker.taskId)
-      if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+    // No request context exists on a ticker, so the loop asks the hub for every
+    // workspace and enters each one explicitly. A folder's slots are renewed by
+    // its own store only.
+    for (const scoped of hub.list()) {
+      storage.run(scopeOfCompany(scoped), () => {
+        // A card that is no longer running must not keep a slot, whatever the
+        // worker registry says: finish, cancel and requeue all release here.
+        scoped.releaseClosedWorkers()
+        for (const worker of scoped.workers.active) {
+          if (!worker?.taskId) continue
+          // A registry restored from disk describes children of an earlier host
+          // process; only a real progress event may revive one (see Company.init).
+          if (worker.adopted) continue
+          scoped.heartbeat(worker.id)
+          scoped.refreshClaim(worker.taskId, worker.claimLock ?? undefined)
+          const task = scoped.getTask(worker.taskId)
+          if (task?.kanbanCardId) void heartbeatCard(task.kanbanCardId, task.sessionId)
+        }
+        // Children that died without an end event are reclaimed by their heartbeat.
+        scoped.reconcileWorkers()
+      })
     }
-    // Children that died without an end event are reclaimed by their heartbeat.
-    company.reconcileWorkers()
   }, 60 * 1000)
   livenessTick.unref?.()
   const stopTicker = () => clearInterval(livenessTick)
   ctx.on('dispose', stopTicker)
   ctx.effect(() => stopTicker)
 
-  ctx.on('subagent/end', info => {
+  scopedOn('subagent/end', info => {
     const worker = workerForEvent(info)
     if (!worker) return
     const report = textOf(info.lastAssistantMessage)
@@ -698,9 +841,19 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  /** The workspace a worker reports against: its own cwd, else ours. */
+  /**
+   * The repository a worker's goal file belongs to: the workspace the agent's
+   * cwd resolves to, never `process.cwd()`. An unresolved agent gets no file and
+   * the writer skips with an event — writing into the wrong repository is worse
+   * than writing nothing.
+   */
   function goalRootOf(agent) {
-    return agent?.cwd ?? process.cwd()
+    const workspace = workspaceOf(agent)
+    if (!workspace) {
+      hub.logEvent('goals/workspace-unresolved', { agentId: agent?.id ?? null }, 'plugin')
+      return null
+    }
+    return repositoryRootOf(workspace.workspaceRoot)
   }
 
   /** A report that mentions talking on the pull request carries that URL. */
@@ -727,7 +880,8 @@ export function apply(ctx, config = {}) {
     // workspace whose exclude cannot be written gets none.
     if (company.config.goals?.enabled !== false) {
       const root = goalRootOf(agent)
-      if (excludeGoals(root)) ensureGoalFile(root)
+      if (root === null) company.logEvent('goals/skipped', { agentId: agent?.id ?? null, reason: 'no workspace resolved for this agent' }, 'controller')
+      else if (excludeGoals(root)) ensureGoalFile(root)
       else company.logEvent('goals/not-excluded', { root, reason: 'the repository could not be told to ignore goal files' }, 'controller')
     }
     const model = resolveModel(agent, override)
@@ -784,6 +938,20 @@ export function apply(ctx, config = {}) {
   }
 
   async function autoPump(sessionId) {
+    // The report that freed the slot carries the workspace it ran in, and the
+    // microtask inherits that context: keep dispatching in the same store
+    // rather than looking the session up again (a session record may be gone).
+    if (storage.getStore()?.workspace) return autoPumpIn(sessionId)
+    const workspace = hub.findBySession(sessionId)
+    if (!workspace) {
+      hub.logEvent('pump/workspace-unresolved', { sessionId }, 'controller')
+      return
+    }
+    const scoped = hub.get(workspace)
+    return storage.run(scopeOfCompany(scoped), () => autoPumpIn(sessionId))
+  }
+
+  async function autoPumpIn(sessionId) {
     if (company.availableSlots() === 0) return
     const task = company.nextQueued(sessionId ? { sessionId } : {})
     if (!task) return
@@ -791,8 +959,8 @@ export function apply(ctx, config = {}) {
     const parent = ceoBySession.get(sessionId) ?? null
     if (!parent || !agent) return
     try {
-      await startWorker(parent, task, agent, new AbortController().signal)
-    } catch {
+      const outcome = await startWorker(parent, task, agent, new AbortController().signal)
+    } catch (error) {
       // The next CEO turn can retry; the task keeps its blocker.
     }
   }
@@ -1309,7 +1477,14 @@ export function apply(ctx, config = {}) {
       name,
       description,
       async execute(args, exec) {
-        return jsonSafe(await execute.call(definition, args, exec))
+        // The single chokepoint: every Director tool runs against the store of
+        // the workspace its caller belongs to. No scope means no answer.
+        const agent = exec?.agent ?? args?.agent ?? null
+        const scope = scopeOf(agent) ?? ambientScope()
+        if (!scope) {
+          throw new WorkspaceIdentityError(`tool "${name}" needs a resolvable workspace for this session`, { tool: name })
+        }
+        return jsonSafe(await storage.run(scope, () => execute.call(definition, args, exec)))
       },
     })
     // The product is Sutra Orchestra; `director_*` stays as a deprecated alias for
@@ -1801,10 +1976,11 @@ export function apply(ctx, config = {}) {
   // ---------------------------------------------------------------- guardrail
 
   ctx.tools.guard(exec => {
-    if (!company.config.enforceGlobalSpawn) return undefined
+    const settings = configFor(exec?.agent ?? exec?.session ?? null)
+    if (!settings.enforceGlobalSpawn) return undefined
     if (!RAW_SPAWN_TOOLS.has(exec.name)) return undefined
     return {
-      reason: `Director enforces a global worker pool of ${company.config.maxWorkers}. "${exec.name}" cannot create agents here; use director_spawn so the limit, queue and reporting stay authoritative.`,
+      reason: `Director enforces a global worker pool of ${settings.maxWorkers}. "${exec.name}" cannot create agents here; use director_spawn so the limit, queue and reporting stay authoritative.`,
       info: { code: 'DIRECTOR_WORKER_POOL' },
     }
   })
@@ -1819,19 +1995,23 @@ export function apply(ctx, config = {}) {
     if (!SHELL_TOOLS.has(exec.name)) return undefined
     const command = typeof exec.arguments?.command === 'string' ? exec.arguments.command : ''
     if (!command) return undefined
+    // The merge allowance is written beside the company store that governs
+    // this call, so one workspace can never spend another's allowance.
+    const scoped = (scopeOf(exec?.agent ?? exec?.session ?? null) ?? ambientScope())?.company ?? null
+    const settings = scoped?.config ?? { ...DEFAULT_CONFIG, ...hub.defaults }
     if (/\bgh\s+pr\s+merge\b/.test(command)) {
-      if (company.config.mergePolicy === 'never') {
+      if (settings.mergePolicy === 'never') {
         return {
           reason: 'Director merge policy is "never": this company does not merge pull requests automatically or on request.',
           info: { code: 'DIRECTOR_MERGE_POLICY' },
         }
       }
-      const taken = claimAllowance({ dir: company.dir.root, command })
+      const taken = claimAllowance({ dir: scoped?.dir.root ?? hub.root, command })
       if (!taken.ok) {
         return { reason: taken.reason, info: { code: 'DIRECTOR_MERGE_ALLOWANCE' } }
       }
     }
-    if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !company.config.allowDirectPush) {
+    if (/\bgit\s+push\b[^\n]*\b(main|master)\b/.test(command) && !settings.allowDirectPush) {
       return {
         reason: 'Director refuses a direct push to the default branch. Work on a branch and open a pull request; set allowDirectPush only for an authorised emergency.',
         info: { code: 'DIRECTOR_PROTECTED_BRANCH' },
@@ -1937,7 +2117,7 @@ export function apply(ctx, config = {}) {
   const API_PREFIX = '/sutra-orchestra/api'
   const API_ROUTE = new RegExp('^' + API_PREFIX.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/?')
 
-  const route = async (req, res) => {
+  const routeInWorkspace = async (req, res) => {
     try {
       if (!localRequest(req)) return json(res, 403, { ok: false, error: 'this route answers the local host only' })
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -2115,6 +2295,21 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  // The panel is a view onto one workspace: the session header picks it, and a
+  // request that cannot be placed is refused instead of reading another folder.
+  const route = async (req, res) => {
+    const agent = boardAgentFor(req) ?? kanbanAgent ?? null
+    const scope = (agent ? scopeOf(agent) : null) ?? ambientScope()
+    if (!scope) {
+      return json(res, 409, {
+        ok: false,
+        error: 'workspace-unresolved',
+        message: 'this request is not bound to a workspace yet; open the panel from a session',
+      })
+    }
+    return storage.run(scope, () => routeInWorkspace(req, res))
+  }
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: API_PREFIX,
@@ -2136,11 +2331,14 @@ export function apply(ctx, config = {}) {
   // startup, so a mirrored card is only deleted once a later pump/status
   // supplies one; the record is still purged now, and the sweep is not
   // repeated thanks to the persisted clock.
-  void sweepTasks('startup')
+  for (const scoped of hub.list()) {
+    storage.run(scopeOfCompany(scoped), () => { void sweepTasks('startup') })
+  }
 
   return {
     company,
-    home: company.home,
+    hub,
+    home: hub.root,
     randomId: () => randomUUID(),
   }
 }
