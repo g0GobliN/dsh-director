@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { createCompany, writeJson } from '../lib/core.js'
+import { workspaceId } from '../lib/workspace.js'
 import {
   DEFAULT_RETENTION_HOURS,
   PURGE_IDLE_AFTER_MS,
@@ -87,6 +88,19 @@ function fakeHost() {
  * A temporary company home with the seeded roster pinned to a temporary
  * workspace, so the goal recorder never appends to the checkout.
  */
+/**
+ * A per-workspace store for a seeded hub: the workspace is the folder the
+ * roster agents name, so the hub places its store under `workspaces/<id>`.
+ */
+function storeFor(plugin, workspace) {
+  return plugin.hub.get({ workspaceId: workspaceId(workspace), workspaceRoot: workspace, repositoryRoot: workspace })
+}
+
+/** A live session in the seeded workspace; tools need one to act at all. */
+function retainedAgent(workspace) {
+  return { id: 'agent-retention', session: { id: 'sess-retention', header: { cwd: workspace } } }
+}
+
 function seededHome() {
   const home = mkdtempSync(join(tmpdir(), 'director-retention-'))
   const workspace = mkdtempSync(join(tmpdir(), 'director-retention-ws-'))
@@ -95,7 +109,7 @@ function seededHome() {
   for (const agent of createCompany({ home }).listAgents()) {
     writeJson(join(home, 'agents', `${agent.id}.json`), { ...agent, cwd: workspace })
   }
-  return home
+  return { home, workspace }
 }
 
 test('a 48h-old Done card is purged', () => {
@@ -179,11 +193,11 @@ test('a terminalAfterMs override changes which terminal cards are purged', () =>
 })
 
 test('a purge writes one tasks/purged event and deletes the record and its card', async () => {
-  const home = seededHome()
+  const { home, workspace } = seededHome()
   const { state, ctx } = fakeHost()
   const plugin = apply(ctx, { home })
-  const company = plugin.company
-  const agent = company.listAgents()[0]
+  const company = storeFor(plugin, workspace)
+  const agent = retainedAgent(workspace)
 
   // `apply()` already swept at startup; make the next sweep due without
   // sleeping and without making the test depend on the wall clock.
@@ -213,7 +227,7 @@ test('a purge writes one tasks/purged event and deletes the record and its card'
   await status.execute({}, { agent })
 
   assert.equal(company.getTask(task.id), null, 'the record is gone from the index')
-  assert.equal(existsSync(join(home, 'tasks', `${task.id}.json`)), false, 'the record file is gone')
+  assert.equal(existsSync(join(company.dir.tasks, `${task.id}.json`)), false, 'the record file is gone')
   assert.ok(
     state.executed.some(entry => entry.name === 'kanban_delete_card' && entry.args.id === 'card-42'),
     'the mirrored card is deleted through the bridge',
@@ -227,20 +241,21 @@ test('a purge writes one tasks/purged event and deletes the record and its card'
 })
 
 test('director_config exposes and applies the owner retention window', async () => {
-  const home = seededHome()
+  const { home, workspace } = seededHome()
   const { state, ctx } = fakeHost()
   const plugin = apply(ctx, { home })
-  const company = plugin.company
+  const company = storeFor(plugin, workspace)
+  const agent = retainedAgent(workspace)
 
   const configTool = state.tools.find(tool => tool.name === 'director_config')
   assert.ok(configTool, 'director_config is registered')
-  const initial = await configTool.execute({ action: 'get' }, {})
+  const initial = await configTool.execute({ action: 'get' }, { agent })
   assert.equal(initial.retentionHours, 48, 'the default window is exposed')
   assert.equal(initial.retention.terminalAfterMs, PURGE_TERMINAL_AFTER_MS)
 
   // An unsupported value is normalised on write, not stored for the sweep to
   // misinterpret as an unbounded (or zero) window.
-  const ignored = await configTool.execute({ action: 'set', patch: { retentionHours: 25 } }, {})
+  const ignored = await configTool.execute({ action: 'set', patch: { retentionHours: 25 } }, { agent })
   assert.equal(ignored.config.retentionHours, 48)
   assert.equal(company.config.retention.hours, 48)
 
@@ -252,16 +267,16 @@ test('director_config exposes and applies the owner retention window', async () 
   task.completedAt = completedAt
   company.saveTask(task)
 
-  await status.execute({}, {})
+  await status.execute({}, { agent })
   assert.ok(company.getTask(task.id), 'the default 48h window keeps a 30h-old terminal card')
 
-  const shortened = await configTool.execute({ action: 'set', patch: { retentionHours: 24 } }, {})
+  const shortened = await configTool.execute({ action: 'set', patch: { retentionHours: 24 } }, { agent })
   assert.equal(shortened.config.retentionHours, 24)
   assert.equal(shortened.config.retention.terminalAfterMs, 24 * HOUR)
   assert.equal(company.config.retention.hours, 24, 'the owner value is stored in the retention block')
 
   company.markSwept(0)
-  await status.execute({}, {})
+  await status.execute({}, { agent })
   assert.equal(company.getTask(task.id), null, 'a 24h window purges the 30h-old terminal card')
   const purged = company.listEvents().filter(event => event.type === 'tasks/purged')
   assert.equal(purged.length, 1)

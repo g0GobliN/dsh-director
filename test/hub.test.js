@@ -1,0 +1,312 @@
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, test } from 'node:test'
+
+import { WorkspaceHub } from '../lib/hub.js'
+import { canonicalRoot, workspaceId } from '../lib/workspace.js'
+
+const roots = []
+after(() => {
+  for (const dir of roots) rmSync(dir, { recursive: true, force: true })
+})
+
+const homeRoot = label => {
+  const dir = mkdtempSync(join(tmpdir(), `director-hub-${label}-`))
+  roots.push(dir)
+  return canonicalRoot(dir)
+}
+
+const folder = label => {
+  const dir = mkdtempSync(join(tmpdir(), `director-ws-${label}-`))
+  roots.push(dir)
+  mkdirSync(join(dir, '.git'))
+  return canonicalRoot(dir)
+}
+
+const workspaceFor = root => ({
+  workspaceId: workspaceId(root),
+  workspaceRoot: root,
+  repositoryRoot: root,
+})
+
+const writeJson = (path, value) => {
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
+
+const readJson = path => JSON.parse(readFileSync(path, 'utf8'))
+
+test('two workspaces open two stores and share one roster', () => {
+  const root = homeRoot('two')
+  const one = folder('one')
+  const two = folder('two')
+  const hub = new WorkspaceHub({ root })
+  const a = hub.get(workspaceFor(one))
+  const b = hub.get(workspaceFor(two))
+
+  assert.notEqual(a.home, b.home)
+  assert.equal(a.home, join(root, 'workspaces', workspaceId(one)))
+  assert.equal(b.home, join(root, 'workspaces', workspaceId(two)))
+  assert.ok(existsSync(join(a.home, 'workspace.json')))
+  assert.equal(readJson(join(a.home, 'workspace.json')).id, workspaceId(one))
+
+  // Specialists are defined once, at the root, for every workspace.
+  assert.equal(a.dir.agents, join(root, 'agents'))
+  assert.equal(b.dir.agents, join(root, 'agents'))
+  assert.deepEqual(
+    a.listAgents().map(agent => agent.id).sort(),
+    hub.global().listAgents().map(agent => agent.id).sort(),
+  )
+})
+
+test('a task belongs to the workspace that created it and to no other', () => {
+  const root = homeRoot('tasks')
+  const one = folder('task-one')
+  const two = folder('task-two')
+  const hub = new WorkspaceHub({ root })
+  const a = hub.get(workspaceFor(one))
+  const b = hub.get(workspaceFor(two))
+
+  const task = a.addTask({ subject: 'Add the health route.', status: 'QUEUED' }, 'owner')
+  assert.equal(task.workspaceId, workspaceId(one))
+  assert.equal(task.workspaceRoot, one)
+  assert.equal(task.repositoryRoot, one)
+
+  assert.equal(b.getTask(task.id), null, 'another workspace never reads the card')
+  assert.deepEqual(b.listTasks(), [])
+  assert.equal(b.nextQueued(), null)
+  assert.equal(a.getTask(task.id).subject, 'Add the health route.')
+})
+
+test('per-workspace settings survive a restart of the hub', () => {
+  const root = homeRoot('settings')
+  const only = folder('settings')
+  const scope = workspaceFor(only)
+  const first = new WorkspaceHub({ root })
+  first.get(scope).updateConfig({ maxWorkers: 1 }, 'owner')
+
+  const reopened = new WorkspaceHub({ root })
+  assert.equal(reopened.get(scope).config.maxWorkers, 1, 'a workspace keeps the limit it was given')
+})
+
+test('the legacy store is partitioned by evidence, ambiguous records are quarantined', () => {
+  const root = homeRoot('migration')
+  const left = folder('legacy-left')
+  const right = folder('legacy-right')
+  const leftId = workspaceId(left)
+  const rightId = workspaceId(right)
+
+  // One task names its workspace directly; one names only a session whose cwd
+  // resolves; one names nothing at all.
+  writeJson(join(root, 'tasks', 'task_left.json'), { id: 'task_left', subject: 'Left work', workspaceId: leftId, workspaceRoot: left })
+  writeJson(join(root, 'sessions', 'session-right.json'), { sessionId: 'session-right', cwd: right })
+  writeJson(join(root, 'tasks', 'task_right.json'), { id: 'task_right', subject: 'Right work', sessionId: 'session-right' })
+  writeJson(join(root, 'tasks', 'task_orphan.json'), { id: 'task_orphan', subject: 'Orphan work' })
+  writeJson(join(root, 'claims', 'task_left.lock'), { taskId: 'task_left', owner: 'ceo' })
+  writeJson(join(root, 'workers.json'), {
+    version: 1,
+    active: [
+      { id: 'w_left', agentId: 'coder', sessionId: 'session-right', status: 'running' },
+      { id: 'w_orphan', agentId: 'qa', status: 'running' },
+    ],
+    queue: [],
+  })
+
+  const hub = new WorkspaceHub({ root })
+  const first = hub.migrate({ snapshot: false })
+  assert.equal(first.alreadyComplete, false)
+  assert.equal(first.quarantined, 2, 'the orphan task and the orphan worker are both reported')
+
+  assert.ok(existsSync(join(root, 'workspaces', leftId, 'tasks', 'task_left.json')))
+  assert.ok(existsSync(join(root, 'workspaces', rightId, 'tasks', 'task_right.json')))
+  assert.ok(existsSync(join(root, 'workspaces', leftId, 'claims', 'task_left.lock')))
+  assert.ok(existsSync(join(root, 'workspaces', rightId, 'workers.json')))
+
+  // Ambiguous records are preserved, never guessed and never dropped.
+  assert.ok(existsSync(join(root, 'workspaces', 'quarantine', 'tasks', 'task_orphan.json')))
+  assert.ok(existsSync(join(root, 'workspaces', 'quarantine', 'workers.json')))
+  assert.ok(existsSync(join(root, 'tasks', 'task_orphan.json')))
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /task_orphan\.json/)
+
+  // A second run neither moves nor duplicates anything.
+  const again = hub.migrate({ snapshot: false })
+  assert.equal(again.alreadyComplete, true)
+  assert.ok(existsSync(join(root, 'workspaces', leftId, 'tasks', 'task_left.json')))
+})
+
+test('a record whose destination already holds different content is kept and reported', () => {
+  const root = homeRoot('collision')
+  const only = folder('collision-ws')
+  const id = workspaceId(only)
+  writeJson(join(root, 'tasks', 'task_collision.json'), {
+    id: 'task_collision',
+    subject: 'Collision',
+    workspaceId: id,
+    workspaceRoot: only,
+  })
+  // A previous, unrelated write already sits where the record would land.
+  writeJson(join(root, 'workspaces', id, 'tasks', 'task_collision.json'), { id: 'someone-else', subject: 'Not this record' })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.ok(existsSync(join(root, 'tasks', 'task_collision.json')), 'the original is never destroyed by a collision')
+  assert.equal(readJson(join(root, 'workspaces', id, 'tasks', 'task_collision.json')).id, 'someone-else', 'the other record is never overwritten')
+  assert.equal(result.journal.problems.length, 1)
+  assert.equal(result.journal.problems[0].kind, 'tasks')
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /different content/)
+
+  // A re-run repairs nothing by guessing; the collision is reported again.
+  const again = hub.migrate({ snapshot: false })
+  assert.ok(existsSync(join(root, 'tasks', 'task_collision.json')))
+  assert.ok(again.alreadyComplete === false)
+})
+
+test('migration takes a snapshot before it moves anything', () => {
+  const root = homeRoot('snapshot')
+  const only = folder('snapshot-ws')
+  writeJson(join(root, 'tasks', 'task_only.json'), { id: 'task_only', subject: 'Only work', workspaceId: workspaceId(only), workspaceRoot: only })
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate()
+  assert.ok(result.snapshot, 'the journal names the snapshot it took')
+  assert.ok(existsSync(join(result.snapshot, 'tasks', 'task_only.json')))
+})
+
+test('a record that names a repository migrates to that workspace, not to a guess', () => {
+  const root = homeRoot('evidence')
+  const named = folder('evidence-named')
+  writeFileSync(join(named, 'README.md'), '# named\n')
+  // A card note carries the marker the company itself writes; a description
+  // may instead name an absolute path the disk can still confirm.
+  writeJson(join(root, 'tasks', 'task_marker.json'), { id: 'task_marker', subject: 'Marker', note: `Repo ${named}\n\nFix the thing.` })
+  writeJson(join(root, 'tasks', 'task_path.json'), {
+    id: 'task_path',
+    subject: 'Path',
+    description: `The bug is in ${join(named, 'README.md')} today.`,
+  })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+  assert.equal(result.quarantined, 0, 'a named repository is enough evidence')
+  assert.ok(existsSync(join(root, 'workspaces', workspaceId(named), 'tasks', 'task_marker.json')), 'the marker decides')
+  assert.ok(existsSync(join(root, 'workspaces', workspaceId(named), 'tasks', 'task_path.json')), 'an absolute path decides')
+})
+
+test('a record that names two repositories is quarantined, never guessed', () => {
+  const root = homeRoot('ambiguous')
+  const left = folder('amb-left')
+  const right = folder('amb-right')
+  writeJson(join(root, 'tasks', 'task_two.json'), {
+    id: 'task_two',
+    subject: 'Two repositories',
+    description: `Repo ${left} and Repo ${right}`,
+  })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+  assert.equal(result.quarantined, 1, 'two candidate repositories is ambiguity')
+  assert.ok(existsSync(join(root, 'workspaces', 'quarantine', 'tasks', 'task_two.json')), 'the copy is kept')
+  assert.ok(existsSync(join(root, 'tasks', 'task_two.json')), 'the original is left in place')
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /names 2 repositories/)
+})
+
+test('a migrated task stays readable through the workspace that received it', () => {
+  const root = homeRoot('readable')
+  const only = folder('readable')
+  // The legacy record predates workspace identity, so it carries no owner and
+  // the store that receives it has to adopt it; hiding it would empty the
+  // board on upgrade while the file sat on disk.
+  writeJson(join(root, 'tasks', 'task_legacy.json'), {
+    id: 'task_legacy',
+    subject: 'A task from before this change',
+    status: 'PENDING',
+    note: `Repo ${only}`,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  })
+
+  const hub = new WorkspaceHub({ root })
+  hub.migrate({ snapshot: false })
+  const company = hub.get(workspaceFor(only))
+
+  const task = company.getTask('task_legacy')
+  assert.ok(task, 'the migrated task is visible')
+  assert.equal(task.workspaceId, workspaceId(only), 'the store stamped its owner')
+  assert.deepEqual(company.listTasks().map(entry => entry.id), ['task_legacy'])
+  company.updateTask('task_legacy', { status: 'QUEUED' })
+  assert.equal(company.getTask('task_legacy').status, 'QUEUED')
+  // A record with no priority and no timestamp still sorts and dispatches.
+  assert.equal(company.nextQueued()?.id, 'task_legacy', 'and it can be dispatched')
+})
+
+test('re-opening a workspace never overwrites a setting the owner changed', () => {
+  const root = homeRoot('reseed')
+  const only = folder('reseed')
+  const scope = workspaceFor(only)
+  writeJson(join(root, 'company.json'), { maxWorkers: 3 })
+
+  const first = new WorkspaceHub({ root })
+  assert.equal(first.get(scope).config.maxWorkers, 3, 'the root file seeds a new workspace')
+  first.get(scope).updateConfig({ maxWorkers: 1 }, 'owner')
+
+  const reopened = new WorkspaceHub({ root, defaults: { maxWorkers: 4 } })
+  assert.equal(reopened.get(scope).config.maxWorkers, 1, 'an owner setting outlives the seed')
+})
+
+test('the shared roster stays coherent when two workspaces touch it', () => {
+  const root = homeRoot('roster')
+  const one = folder('roster-one')
+  const two = folder('roster-two')
+  const hub = new WorkspaceHub({ root })
+  const a = hub.get(workspaceFor(one))
+  const b = hub.get(workspaceFor(two))
+
+  a.createAgent({ id: 'temp-worker', name: 'QA Temp', role: 'coder', department: 'Engineering' })
+  assert.ok(b.getAgent('temp-worker'), 'a specialist created in one workspace is visible in the other')
+  assert.ok(hub.global().getAgent('temp-worker'), 'and in the shared roster')
+
+  a.updateAgent('temp-worker', { name: 'Renamed' })
+  assert.equal(b.getAgent('temp-worker').name, 'Renamed', 'an update is not masked by a stale cache')
+
+  a.deleteAgent('temp-worker')
+  assert.equal(b.getAgent('temp-worker'), null, 'a deletion is not resurrected by the other cache')
+  assert.equal(existsSync(join(root, 'agents', 'temp-worker.json')), false)
+})
+
+test('an event that names no workspace is parked whole, not discarded', () => {
+  const root = homeRoot('parked')
+  const hub = new WorkspaceHub({ root })
+  hub.parkUndelivered('subagent/end', { id: 'child_lost' })
+
+  const lines = readFileSync(join(root, 'undelivered', 'events.jsonl'), 'utf8').trim().split('\n')
+  assert.equal(lines.length, 1)
+  assert.deepEqual(JSON.parse(lines[0]).payload, { id: 'child_lost' })
+  assert.equal(JSON.parse(lines[0]).event, 'subagent/end')
+})
+
+test('a directory without workspace.json is never adopted as a workspace', () => {
+  const root = homeRoot('stray')
+  const stray = join(root, 'workspaces', 'ws_stray', 'sessions')
+  mkdirSync(stray, { recursive: true })
+  writeFileSync(join(stray, 'sess-stray.json'), JSON.stringify({ id: 'sess-stray' }), 'utf8')
+
+  const hub = new WorkspaceHub({ root })
+  assert.deepEqual(hub.list(), [])
+  assert.equal(hub.findBySession('sess-stray'), null)
+  assert.equal(existsSync(join(root, 'workspaces', 'ws_stray', 'workspace.json')), false)
+})
+
+test('a child stays bound to the workspace that started it, across restarts', () => {
+  const root = homeRoot('children')
+  const hub = new WorkspaceHub({ root })
+  const workspace = { workspaceId: 'ws_child', workspaceRoot: '/tmp/child-repo', repositoryRoot: '/tmp/child-repo' }
+  hub.rememberChild('child_1', workspace)
+
+  const reopened = new WorkspaceHub({ root })
+  const found = reopened.workspaceForChild('child_1')
+  assert.equal(found.workspaceId, 'ws_child')
+  assert.equal(found.workspaceRoot, '/tmp/child-repo')
+  assert.equal(found.source, 'child')
+  assert.equal(reopened.workspaceForChild('child_unknown'), null)
+})

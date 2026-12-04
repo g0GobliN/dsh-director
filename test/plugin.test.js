@@ -12,6 +12,7 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { createCompany, writeJson } from '../lib/core.js'
 import { allowMerge, claimAllowance, claimFile } from '../lib/release.js'
+import { canonicalRoot, workspaceId } from '../lib/workspace.js'
 
 const homes = []
 after(() => {
@@ -139,6 +140,8 @@ function harness(options = {}) {
       },
     },
   }
+  harnessWorkspace = workspace
+  state.defaultAgent = { id: 'agent-harness-tool', session: { id: 'session-harness-tool' }, cwd: workspace }
   apply(ctx, { home, ...options })
   // apply() seeds the roster too; prove it did not overwrite the pinned cwd,
   // otherwise the leak this file guards against would silently come back.
@@ -146,10 +149,16 @@ function harness(options = {}) {
     if (!pinned.includes(agent.id)) continue
     assert.equal(agent.cwd, workspace, `agent ${agent.id} must keep its workspace after apply()`)
   }
-  return { ctx, state, home, workspace }
+  // Execution state lives under workspaces/<id>/ now; `home` is what the store
+  // calls its root, so a test reads the same paths the plugin writes.
+  const storeHome = join(canonicalRoot(home), 'workspaces', workspaceId(canonicalRoot(workspace)))
+  return { ctx, state, home: storeHome, rootHome: home, workspace }
 }
 
-const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
+// Every fake agent belongs to the harness workspace: a session without a cwd
+// is not resolvable to a workspace, and the plugin now refuses to guess.
+let harnessWorkspace = null
+const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id }, cwd: harnessWorkspace })
 
 function boardEnvelope(kanban, extra = {}) {
   return {
@@ -197,7 +206,12 @@ function respond(name, args, kanban) {
 function toolOf(state, name) {
   const definition = state.tools.find(item => item.name === name)
   assert.ok(definition, `tool ${name} is registered`)
-  return definition
+  // The host always hands a tool the agent it was called for; this harness says
+  // which workspace that agent belongs to, so the tool has a scope to run in.
+  return {
+    ...definition,
+    execute: (args, exec) => definition.execute(args, exec?.agent ? exec : { ...(exec ?? {}), agent: state.defaultAgent }),
+  }
 }
 
 test('the plugin registers its tools, prompt section, events and HTTP route', () => {
@@ -255,17 +269,23 @@ test('the guard denies raw spawn tools while the pool is enforced', () => {
 
 test('a merge needs the single-use allowance the executor wrote, and never runs under a "never" policy', async () => {
   const { state, home } = harness()
-  const merge = { name: 'bash', arguments: { command: 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab' } }
+  // A merge is judged in the workspace of the session that runs it, so the
+  // fixture binds one; an unbound shell can spend no allowance at all.
+  const agent = sessionAgent('session-merge-allowance')
+  const pinned = 'gh pr merge 42 --squash --match-head-commit abababababababababababababababababababab'
+  const merge = { name: 'bash', agent, arguments: { command: pinned } }
+
+  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_WORKSPACE_UNRESOLVED')
 
   const denied = state.guard(merge)
   assert.equal(denied.info.code, 'DIRECTOR_MERGE_ALLOWANCE')
   assert.match(denied.reason, /no merge allowance for PR 42/)
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr view 42' } }), undefined)
+  assert.equal(state.guard({ name: 'bash', agent, arguments: { command: 'gh pr view 42' } }), undefined)
 
   const written = allowMerge({ dir: home, prUrl: 'https://github.com/g0GobliN/dsh-director/pull/42', headSha: 'abababababababababababababababababababab' })
   assert.equal(written.ok, true)
   // Without the pin the guard refuses even with a valid token on disk.
-  assert.equal(state.guard({ name: 'bash', arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
+  assert.equal(state.guard({ name: 'bash', agent, arguments: { command: 'gh pr merge 42 --squash' } }).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
   assert.equal(state.guard(merge), undefined)
   // The allowance is spent by the merge it was written for.
   assert.equal(state.guard(merge).info.code, 'DIRECTOR_MERGE_ALLOWANCE')
@@ -287,6 +307,18 @@ test('the shell guard refuses a direct push to the default branch', async () => 
 test('a bundle-level override can lift the spawn guard', () => {
   const loose = harness({ enforceGlobalSpawn: false })
   assert.equal(loose.state.guard({ name: 'subagent' }), undefined)
+})
+
+test('a session the plugin cannot place is refused, even with one workspace', async () => {
+  const { state } = harness()
+  const stray = { id: 'agent-stray', session: { id: 'session-stray' } }
+  await assert.rejects(
+    () => toolOf(state, 'director_task').execute({ action: 'list' }, { agent: stray }),
+    error => error.code === 'workspace-unresolved',
+  )
+  // The host itself may still ask: a call that names nobody is not a stray session.
+  const listed = await toolOf(state, 'director_task').execute({ action: 'list' })
+  assert.ok(Array.isArray(listed.tasks))
 })
 
 test('the guard follows a runtime limit change', async () => {
@@ -452,6 +484,9 @@ test('raw spawns are refused before they can create a third worker', async () =>
 
 test('the HTTP route serves state and applies a config write', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const call = (method, url, body) => new Promise((resolve, reject) => {
     const req = {
@@ -494,6 +529,9 @@ test('the HTTP route serves state and applies a config write', async () => {
 
 test('the board write routes refuse a request they cannot act on', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const call = (method, url, body) => new Promise((resolve, reject) => {
     const req = {
@@ -525,9 +563,20 @@ test('the board write routes refuse a request they cannot act on', async () => {
   assert.equal(long.status, 400)
   assert.match(long.body.error, /2000 characters/)
 
+  // With a session bound, the sync is a normal call; without one the panel is
+  // told to open a Director turn instead of being silently pointed at a folder.
   const sync = await call('POST', '/sutra-orchestra/api/board/sync')
-  assert.equal(sync.status, 400)
-  assert.match(sync.body.error, /no live agent/)
+  assert.equal(sync.status, 200)
+  assert.equal(sync.body.ok, true)
+})
+
+test('the panel refuses a board request while no Director turn is open', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  await route.handler({ method: 'POST', url: '/sutra-orchestra/api/board/sync' }, response)
+  assert.equal(response.statusCode, 400)
+  assert.match(JSON.parse(response.body).error, /no live agent/)
 })
 
 test('the board answers as soon as a session starts, before any Director tool runs', async () => {
@@ -694,8 +743,9 @@ test('a finished task is never reopened by a stale card', async () => {
 test('a mirror failure keeps an existing blocker and reports kanban/failed once', async () => {
   const { state } = harness({ failTools: ['kanban_add_card'] })
   const task = toolOf(state, 'director_task')
-  // No agent in the exec context: the create-time mirror is skipped, so only the
-  // explicit sync below can fail.
+  // The create-time mirror fails too, because the tool is broken from the
+  // start. Every mirror attempt owns its own report; one attempt must never
+  // report twice.
   const created = await task.execute({ action: 'create', subject: 'Blocked mirror' })
   // addTask starts every card without a blocker, so the CEO has to set one.
   await task.execute({ action: 'update', id: created.id, blocker: 'waiting on review' })
@@ -706,18 +756,22 @@ test('a mirror failure keeps an existing blocker and reports kanban/failed once'
   assert.match(after.blocker, /waiting on review/, 'the real blocker survives the mirror failure')
   assert.match(after.blocker, /kanban-mirror/, 'the mirror failure is appended, not substituted')
   const route = state.routes[0]
-  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
-  const request = { method: 'GET', url: '/sutra-orchestra/api/state' }
-  await route.handler(request, response)
-  let payload
-  try {
-    payload = JSON.parse(response.body)
-  } catch {
-    assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+  const readFailed = async () => {
+    const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+    await route.handler({ method: 'GET', url: '/sutra-orchestra/api/state' }, response)
+    let payload
+    try {
+      payload = JSON.parse(response.body)
+    } catch {
+      assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+    }
+    return payload.events.filter(event => event.type === 'kanban/failed')
   }
-  const failed = payload.events.filter(event => event.type === 'kanban/failed')
-  assert.equal(failed.length, 1, 'the bridge reports the failure exactly once')
-  assert.match(failed[0].detail ?? failed[0].note ?? JSON.stringify(failed[0]), /kanban_add_card is unavailable/)
+  const failed = await readFailed()
+  assert.equal(failed.length, 2, 'each mirror attempt — create and explicit sync — reports once')
+  for (const event of failed) {
+    assert.match(event.detail ?? event.note ?? JSON.stringify(event), /kanban_add_card is unavailable/)
+  }
 })
 
 test('a successful sync clears a stale kanban-mirror blocker and keeps a real one', async () => {
@@ -769,6 +823,9 @@ test('the improve tool lists, reviews and refuses a policy change', async () => 
 
 test('the API rejects a body that is not a JSON object', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   const request = async body => {
@@ -787,6 +844,9 @@ test('the API rejects a body that is not a JSON object', async () => {
 
 test('the state route carries kanban and improvement sections', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   await route.handler({ method: 'GET', url: '/sutra-orchestra/api/state' }, response)
@@ -860,11 +920,10 @@ async function waitFor(taskNow, predicate, label) {
 const atStage = name => now => now.flow?.stage === name && now.flow?.spawned?.stage === name
 
 test('a PASS that names the command it ran advances the card and records the evidence', async () => {
-  const { state, home } = harness()
-  const workspace = join(home, 'workspace')
+  const { state, workspace } = harness()
   const spawn = toolOf(state, 'director_spawn')
   // The CEO's workspace is where the worker runs; it is not the company home.
-  const agent = { ...sessionAgent('session-evidence-pass'), cwd: workspace }
+  const agent = sessionAgent('session-evidence-pass')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   state.handlers.get('subagent/end')({ id: started.childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'Implemented.\n\nEVIDENCE:\n- `npm test` exit 0\n- npm run check exit 0\n\nDIRECTOR-VERDICT: PASS' }] })
@@ -899,10 +958,9 @@ test('a PASS with no command that ran holds the card and names the stage', async
 })
 
 test('a PASS whose evidence block cannot be read holds the card and names the line', async () => {
-  const { state, home } = harness()
-  const workspace = join(home, 'workspace')
+  const { state, workspace } = harness()
   const spawn = toolOf(state, 'director_spawn')
-  const agent = { ...sessionAgent('session-evidence-malformed'), cwd: workspace }
+  const agent = sessionAgent('session-evidence-malformed')
   const started = await spawn.execute({ agent: 'coder', task: 'Add the health route.', subject: 'Health route', flow: true }, { agent, signal: new AbortController().signal })
   const taskNow = () => toolOf(state, 'director_task').execute({ action: 'get', id: started.taskId })
   // One readable bullet does not make a half-unreadable block evidence.

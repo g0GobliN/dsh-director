@@ -17,15 +17,24 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { claimAllowance } from '../lib/release.js'
 import { DECISIONS, TRANSITION_LIMIT, describe, latest, normaliseList, record } from '../lib/transitions.js'
+import { workspaceId } from '../lib/workspace.js'
 
 const homes = []
+// The folder the fake session works in. A live agent must state its workspace,
+// so the harness gives every fake session one; the plugin never guesses it.
+let currentWorkspace = null
+// The store of that workspace: tasks live under workspaces/<id>/tasks, not at
+// the root, so a test reads the record where the plugin actually wrote it.
+let currentStore = null
 after(() => {
   for (const home of homes) rmSync(home, { recursive: true, force: true })
 })
 
 function harness() {
   const home = mkdtempSync(join(tmpdir(), 'director-transitions-'))
-  homes.push(home)
+  const workspace = mkdtempSync(join(tmpdir(), 'director-transitions-ws-'))
+  homes.push(home, workspace)
+  currentWorkspace = workspace
   const state = {
     tools: [],
     sections: [],
@@ -93,10 +102,17 @@ function harness() {
     },
   }
   const plugin = apply(ctx, { home })
-  return { state, home, company: plugin.company }
+  currentStore = plugin.hub.homeOf(workspaceId(currentWorkspace))
+  // Direct model calls go to the store of this workspace, not to a global one:
+  // there is no global store any more.
+  const scoped = plugin.hub.get({ workspaceId: workspaceId(currentWorkspace), workspaceRoot: currentWorkspace, repositoryRoot: currentWorkspace })
+  return { state, home, company: scoped, hub: plugin.hub }
 }
 
-const sessionAgent = (id = 'session-test-1') => ({ id: `agent-${id}`, session: { id } })
+const sessionAgent = (id = 'session-test-1') => ({
+  id: `agent-${id}`,
+  session: { id, header: { cwd: currentWorkspace } },
+})
 
 function argsOf(call) {
   if (!call?.arguments) return {}
@@ -135,7 +151,8 @@ function toolOf(state, name) {
 // The saved record, not the rendered line, is what a transition's fields are
 // asserted on.
 function taskFile(home, id) {
-  return JSON.parse(readFileSync(join(home, 'tasks', `${id}.json`), 'utf8'))
+  const root = currentStore ?? home
+  return JSON.parse(readFileSync(join(root, 'tasks', `${id}.json`), 'utf8'))
 }
 
 const taskNow = (state, id) => () => toolOf(state, 'director_task').execute({ action: 'get', id })
