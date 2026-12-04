@@ -296,3 +296,17 @@ test('a directory without workspace.json is never adopted as a workspace', () =>
   assert.equal(hub.findBySession('sess-stray'), null)
   assert.equal(existsSync(join(root, 'workspaces', 'ws_stray', 'workspace.json')), false)
 })
+
+test('a child stays bound to the workspace that started it, across restarts', () => {
+  const root = homeRoot('children')
+  const hub = new WorkspaceHub({ root })
+  const workspace = { workspaceId: 'ws_child', workspaceRoot: '/tmp/child-repo', repositoryRoot: '/tmp/child-repo' }
+  hub.rememberChild('child_1', workspace)
+
+  const reopened = new WorkspaceHub({ root })
+  const found = reopened.workspaceForChild('child_1')
+  assert.equal(found.workspaceId, 'ws_child')
+  assert.equal(found.workspaceRoot, '/tmp/child-repo')
+  assert.equal(found.source, 'child')
+  assert.equal(reopened.workspaceForChild('child_unknown'), null)
+})

@@ -701,6 +701,12 @@ export function apply(ctx, config = {}) {
   const scopeForInfo = info => {
     const childId = info?.id ?? info?.childId ?? null
     if (childId) {
+      // A child recorded at spawn time answers even after its worker released.
+      const remembered = hub.workspaceForChild(childId)
+      if (remembered) {
+        const scoped = hub.get(remembered)
+        if (scoped) return scopeOfCompany(scoped)
+      }
       for (const scoped of hub.list()) {
         if (scoped.workers.active.some(item => item.childId === childId)) return scopeOfCompany(scoped)
       }
@@ -1056,6 +1062,9 @@ export function apply(ctx, config = {}) {
         ...(model.options === undefined ? {} : { agentOptions: model.options }),
       })
       company.attachChild(reservation.worker.id, started.childId)
+      // Durable outside the workspace store: a host event names the child, not
+      // the store, and it may arrive after the worker was released.
+      hub.rememberChild(started.childId, company.workspace)
       company.updateTask(task.id, { assignee: `${agent.id}:${started.childId}` }, 'ceo')
       // Bind the flow stage to the worker that actually runs it, so a report is
       // only ever consumed by the stage it was spawned for.
