@@ -497,6 +497,15 @@ export function apply(ctx) {
   if (typeof ctx.plugin === 'function') ctx.plugin({ name: workflowPlugin.name, inject: workflowPlugin.inject, apply: workflowPlugin.apply })
   const getFs = () => ctx.get('fs')
   const getPolicy = () => ctx.get('sandboxPolicy')
+  // Every board read goes through one guard: an empty, truncated or hand-edited
+  // file yields the fallback instead of throwing out of the whole tool.
+  const parseJson = (text, fallback) => {
+    try {
+      return JSON.parse(text)
+    } catch {
+      return fallback
+    }
+  }
   const getWorkspaceRegistry = () => ctx.get('workspaceRegistry')
   const getAttachments = () => ctx.get('attachments')
   const imageLimits = () => {
@@ -575,7 +584,37 @@ export function apply(ctx) {
             const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
             const text = await fs.readText(local)
             if (typeof text === 'string' && text.trim()) {
-              await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+              // Read the shared file again immediately before writing: another
+              // folder can create it between the check and this write, and
+              // adopting over a board that just appeared would drop its cards.
+              let stillMissing = true
+              try {
+                await fs.readText(target)
+                stillMissing = false
+              } catch (err2) {
+                if (!isNotFound(err2)) throw err2
+              }
+              if (stillMissing) {
+                await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+                // A racing writer can still win between the write and the read
+                // below; merging the cards the adopted board holds into whatever
+                // the shared file now says makes the last writer keep both.
+                try {
+                  const mine = parseJson(text, null)
+                  const theirs = parseJson(await fs.readText(target), null)
+                  if (mine && theirs && Array.isArray(mine.cards) && Array.isArray(theirs.cards)) {
+                    const known = new Set(theirs.cards.map((c) => c && c.id))
+                    const missing = mine.cards.filter((c) => c && !known.has(c.id))
+                    if (missing.length) {
+                      theirs.cards = [...theirs.cards, ...missing]
+                      await fs.writeText(target, JSON.stringify(theirs), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+                    }
+                  }
+                } catch {
+                  // The adopted board is already on disk; a failed merge only
+                  // means the racing writer's copy stands, not that this one lost.
+                }
+              }
             }
           } catch {
             // Nothing to adopt; the first save creates the shared board.
@@ -620,7 +659,7 @@ export function apply(ctx) {
     try {
       const text = await fs.readText(target)
       if (typeof text !== 'string' || !text.trim()) return null
-      const parsed = JSON.parse(text)
+      const parsed = parseJson(text, null)
       if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.columns)) return null
       return parsed.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
     } catch (err) {
@@ -943,6 +982,7 @@ export function apply(ctx) {
         }
       }
       if (globalScope()) mergeSharedLanes(board, await readSharedLanes())
+      seedBeatClock(board)
       boards.set(key, board)
       if (migrated && fs && target) {
         try {
@@ -1106,13 +1146,34 @@ export function apply(ctx) {
 
   // A heartbeat is the visible sign that someone is still working the card;
   // one per card per minute keeps the drawer readable without losing freshness.
+  // The last heartbeat per card is kept in a map seeded from the activity log:
+  // both the heartbeat path and noteHeartbeat used to scan and copy the whole
+  // 5000-entry log on every mutation just to find the newest line for one card.
+  const beatClock = new WeakMap()
+  const beatsOf = (board) => {
+    let map = beatClock.get(board)
+    if (!map) {
+      map = new Map()
+      beatClock.set(board, map)
+    }
+    return map
+  }
+  const lastBeatMs = (board, cardId) => beatsOf(board).get(cardId)
+  const setLastBeat = (board, cardId, ms) => beatsOf(board).set(cardId, ms)
+  const seedBeatClock = (board) => {
+    for (const ev of Array.isArray(board.activities) ? board.activities : []) {
+      if (!ev || ev.type !== 'heartbeat' || !ev.cardId) continue
+      const at = Date.parse(ev.meta && ev.meta.at ? ev.meta.at : ev.ts)
+      if (!Number.isFinite(at)) continue
+      const known = beatsOf(board).get(ev.cardId)
+      if (!Number.isFinite(known) || at > known) beatsOf(board).set(ev.cardId, at)
+    }
+  }
   const noteHeartbeat = (board, card, actor, action) => {
     const now = Date.now()
-    const last = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-    // The heartbeat path writes the event time into meta.at; the dedupe window
-    // must read the same field or every move would log a fresh line.
-    const lastAt = last ? Date.parse(last.meta?.at ?? last.ts) : NaN
+    const lastAt = lastBeatMs(board, card.id)
     if (Number.isFinite(lastAt) && now - lastAt < 60000) return
+    setLastBeat(board, card.id, now)
     record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at: new Date(now).toISOString(), action } })
   }
 
@@ -1150,7 +1211,7 @@ export function apply(ctx) {
       let entries = []
       try {
         const text = await fs.readText(path)
-        const parsed = typeof text === 'string' && text.trim() ? JSON.parse(text) : []
+        const parsed = typeof text === 'string' && text.trim() ? parseJson(text, []) : []
         if (Array.isArray(parsed)) entries = parsed
       } catch {
         entries = []
@@ -1542,18 +1603,18 @@ export function apply(ctx) {
         if (renewing) card.claimExpiresAt = Date.now() + ttl
         // A heartbeat is the card's own log line: the drawer shows the last 20.
         // Rapid beats collapse into one line per minute so the log stays readable.
-        const lastBeat = [...board.activities].reverse().find((ev) => ev.cardId === card.id && ev.type === 'heartbeat')
-        // A missing or malformed stamp means "no beat yet", not "a beat just now":
-    // record it, otherwise a card with an unreadable line never heartbeats.
-    const previousBeat = lastBeat ? Date.parse(lastBeat.meta?.at ?? lastBeat.ts) : NaN
-    const beatDelta = Number.isFinite(previousBeat) ? Date.now() - previousBeat : NaN
-    const beatNow = !Number.isFinite(beatDelta) || beatDelta >= 60000
+        // A missing or unreadable stamp means "no beat yet", not "a beat just now":
+        // record it, otherwise a card whose last line cannot be dated never beats.
+        const previousBeat = lastBeatMs(board, card.id)
+        const beatDelta = Number.isFinite(previousBeat) ? Date.now() - previousBeat : NaN
+        const beatNow = !Number.isFinite(beatDelta) || beatDelta >= 60000
         // Only the line this heartbeat wrote is rolled back: activities added
         // by another caller while the save was in flight must survive a refusal.
         let beatId = null
         if (beatNow) {
           record(board, { cardId: card.id, type: 'heartbeat', source: actor, meta: { at, claimRenewed: renewing } })
           beatId = board.activities[board.activities.length - 1]?.id ?? null
+          setLastBeat(board, card.id, Date.now())
         }
         // A save that throws is a refused heartbeat too: the card must go back
         // to what the caller had rather than keep a clock the file never saw.
@@ -1572,7 +1633,8 @@ export function apply(ctx) {
             const fs = getFs()
             const target = await targetOf(workspace)
             if (!fs || !target) throw new Error('no board file to read back')
-            const fresh = JSON.parse(await fs.readText(target))
+            const fresh = parseJson(await fs.readText(target), null)
+        if (!fresh || typeof fresh !== 'object') throw new Error('board file is not readable JSON')
             if (Array.isArray(fresh.cards)) board.cards = fresh.cards
             if (Array.isArray(fresh.columns)) board.columns = fresh.columns
             if (fresh.labels && typeof fresh.labels === 'object') board.labels = fresh.labels
@@ -1581,6 +1643,7 @@ export function apply(ctx) {
           } catch {
             card.lastHeartbeatAt = previousHeartbeatAt
             card.claimExpiresAt = previousClaimExpiresAt
+            setLastBeat(board, card.id, previousBeat)
           }
           return result({ error: 'Heartbeat could not be saved; the card was not changed' })
         }

@@ -36,20 +36,21 @@ const iso = ms => new Date(ms).toISOString()
 
 // Tests read the board file directly, so a malformed write must fail with the
 // file name and the parser's message instead of an unhandled exception.
-const readSavedBoard = file => {
+const readJsonFile = file => {
   let text
   try {
     text = readFileSync(file, 'utf8')
   } catch (err) {
-    assert.fail('the saved board must be readable: ' + err.message)
+    assert.fail('the file must be readable: ' + file + ': ' + err.message)
   }
-  assert.ok(text.trim(), 'the saved board must not be empty')
+  assert.ok(text.trim(), 'the file must not be empty: ' + file)
   try {
     return JSON.parse(text)
   } catch (err) {
-    assert.fail('the saved board must be valid JSON: ' + err.message)
+    assert.fail('the file must be valid JSON: ' + file + ': ' + err.message)
   }
 }
+const readSavedBoard = file => readJsonFile(file)
 const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Cancelled', 'Failed']
 
 // ---- the board plugin, against a real directory ----------------------------
@@ -747,13 +748,13 @@ test('finished cards older than the retention window are swept', async () => {
   assert.ok(after.cards.some(card => card.id === created.cardId), 'a read shows the card until the sweep removes it')
   // A read must not delete the card: only the explicit sweep writes the removal,
   // so an unrelated save can never drop someone else's card.
-  const onDisk = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  const onDisk = readJsonFile(join(workspace, BOARD_FILE))
   assert.ok(onDisk.cards.some(card => card.id === created.cardId), 'a read keeps the card on disk')
   const swept = await second.run('kanban_sweep_cards')
   assert.match(swept.message, /Removed 1 finished card/, 'the sweep reports the one card it removed')
-  const pruned = JSON.parse(readFileSync(join(workspace, BOARD_FILE), 'utf8'))
+  const pruned = readJsonFile(join(workspace, BOARD_FILE))
   assert.ok(!pruned.cards.some(card => card.id === created.cardId), 'the sweep removes it from disk')
-  const archived = JSON.parse(readFileSync(join(workspace, 'board-archive.json'), 'utf8'))
+  const archived = readJsonFile(join(workspace, 'board-archive.json'))
   assert.ok(archived.some(entry => entry.card && entry.card.id === created.cardId), 'the removed card is archived before it goes')
 })
 
