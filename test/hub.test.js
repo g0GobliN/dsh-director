@@ -136,6 +136,34 @@ test('the legacy store is partitioned by evidence, ambiguous records are quarant
   assert.ok(existsSync(join(root, 'workspaces', leftId, 'tasks', 'task_left.json')))
 })
 
+test('a record whose destination already holds different content is kept and reported', () => {
+  const root = homeRoot('collision')
+  const only = folder('collision-ws')
+  const id = workspaceId(only)
+  writeJson(join(root, 'tasks', 'task_collision.json'), {
+    id: 'task_collision',
+    subject: 'Collision',
+    workspaceId: id,
+    workspaceRoot: only,
+  })
+  // A previous, unrelated write already sits where the record would land.
+  writeJson(join(root, 'workspaces', id, 'tasks', 'task_collision.json'), { id: 'someone-else', subject: 'Not this record' })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.ok(existsSync(join(root, 'tasks', 'task_collision.json')), 'the original is never destroyed by a collision')
+  assert.equal(readJson(join(root, 'workspaces', id, 'tasks', 'task_collision.json')).id, 'someone-else', 'the other record is never overwritten')
+  assert.equal(result.journal.problems.length, 1)
+  assert.equal(result.journal.problems[0].kind, 'tasks')
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /different content/)
+
+  // A re-run repairs nothing by guessing; the collision is reported again.
+  const again = hub.migrate({ snapshot: false })
+  assert.ok(existsSync(join(root, 'tasks', 'task_collision.json')))
+  assert.ok(again.alreadyComplete === false)
+})
+
 test('migration takes a snapshot before it moves anything', () => {
   const root = homeRoot('snapshot')
   const only = folder('snapshot-ws')
