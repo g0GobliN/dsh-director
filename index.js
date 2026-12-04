@@ -248,36 +248,26 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  // A workspace that is the only one the hub knows is not a guess: a call that
-  // names no folder can only mean that workspace, and there is nothing else it
-  // could write to. As soon as a second workspace exists this answers null and
-  // the caller fails closed again.
-  const soleNoted = new Set()
-  const soleScope = () => {
-    let all
+  /**
+   * The workspace a stored session record names, if the deployment kept one.
+   * This is the session's own evidence, not a guess from another session.
+   */
+  const sessionScope = agent => {
+    const id = sessionIdOf(agent)
+    if (!id) return null
     try {
-      all = hub.list()
+      const found = hub.findBySession(id)
+      return found ? scopeOfCompany(found) : null
     } catch {
       return null
     }
-    if (all.length !== 1) return null
-    const scope = scopeOfCompany(all[0])
-    if (!soleNoted.has(scope.workspace.workspaceId)) {
-      soleNoted.add(scope.workspace.workspaceId)
-      hub.logEvent(
-        'scope/sole-workspace',
-        { workspaceId: scope.workspace.workspaceId, reason: 'the caller named no folder and this is the only workspace the hub knows' },
-        'plugin',
-      )
-    }
-    return scope
   }
 
-  /** The scope object every scoped call runs inside. */
+  /** The scope object every scoped call runs inside, or null when nothing names one. */
   const scopeOf = agent => {
     const workspace = workspaceOf(agent)
-    if (!workspace) return soleScope()
-    return { workspace, company: hub.get(workspace) }
+    if (workspace) return { workspace, company: hub.get(workspace) }
+    return sessionScope(agent)
   }
 
   const scopeOfCompany = scoped => ({
@@ -309,14 +299,22 @@ export function apply(ctx, config = {}) {
       const scoped = found ? hub.get(found) : null
       if (scoped) return scopeOfCompany(scoped)
     }
-    // No ambient guess: inheriting the last board agent's workspace would let a
-    // call, or the guard that screens it, act on a workspace it never named.
+    // A call that names nobody is the host speaking, not some other session: it
+    // is answered by the session that opened the board. A call that names a
+    // candidate it cannot place is refused instead of inheriting a neighbour.
+    if (candidate === null || candidate === undefined) return ambientScope()
     return scopeOf(candidate)
   }
 
   /** The configuration that governs `agent`, or the deployment defaults. */
   const configFor = agent => {
-    const scope = scopeOf(agent) ?? ambientScope()
+    // The host itself may act without naming an agent; a named agent that cannot
+    // be placed gets the deployment defaults rather than a neighbour's limits.
+    if (!agent) {
+      const ambient = ambientScope()
+      return ambient ? ambient.company.config : { ...DEFAULT_CONFIG, ...hub.defaults }
+    }
+    const scope = scopeOf(agent)
     return scope ? scope.company.config : { ...DEFAULT_CONFIG, ...hub.defaults }
   }
 
@@ -656,21 +654,12 @@ export function apply(ctx, config = {}) {
     improvers.set(scoped.workspace.id, created)
     return created
   }
-  // The ticker and the review clock reach the improver without an agent, so the
-  // proxy answers from the sole workspace when the hub knows exactly one and
-  // still refuses a genuinely ambiguous call.
-  const soleCompany = () => {
-    try {
-      const all = hub.list()
-      return all.length === 1 ? all[0] : null
-    } catch {
-      return null
-    }
-  }
+  // The ticker and the review clock reach the improver without an agent, so a
+  // read answers empty and says so instead of throwing from a getter.
   const missedImprover = new Set()
   const improver = new Proxy({}, {
     get(_target, property) {
-      const scoped = storage.getStore()?.company ?? soleCompany()
+      const scoped = storage.getStore()?.company ?? null
       if (!scoped) {
         // A timer or a route reading the improver must not throw: with several
         // workspaces an unscoped read answers empty and says so once, while a
@@ -733,8 +722,7 @@ export function apply(ctx, config = {}) {
       ?? (info ? ceoBySession.get(sessionIdOf(info)) : null)
       ?? null
     if (agent) return scopeOf(agent)
-    // Nothing named a folder, but a hub with one workspace has only one answer.
-    return soleScope()
+    return null
   }
 
   /**
@@ -2475,7 +2463,7 @@ export function apply(ctx, config = {}) {
   // request that cannot be placed is refused instead of reading another folder.
   const route = async (req, res) => {
     const agent = boardAgentFor(req) ?? kanbanAgent ?? null
-    const scope = (agent ? scopeOf(agent) : null) ?? ambientScope()
+    const scope = agent ? scopeOf(agent) : null
     if (!scope) {
       // No agent at all is the ordinary "no Director turn opened yet" case, so
       // the panel is told that instead of a workspace error it cannot act on.

@@ -309,6 +309,18 @@ test('a bundle-level override can lift the spawn guard', () => {
   assert.equal(loose.state.guard({ name: 'subagent' }), undefined)
 })
 
+test('a session the plugin cannot place is refused, even with one workspace', async () => {
+  const { state } = harness()
+  const stray = { id: 'agent-stray', session: { id: 'session-stray' } }
+  await assert.rejects(
+    () => toolOf(state, 'director_task').execute({ action: 'list' }, { agent: stray }),
+    error => error.code === 'workspace-unresolved',
+  )
+  // The host itself may still ask: a call that names nobody is not a stray session.
+  const listed = await toolOf(state, 'director_task').execute({ action: 'list' })
+  assert.ok(Array.isArray(listed.tasks))
+})
+
 test('the guard follows a runtime limit change', async () => {
   const { state } = harness()
   const config = toolOf(state, 'director_config')
