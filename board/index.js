@@ -562,6 +562,64 @@ export function apply(ctx) {
         : { mode: (policy && policy.defaultMode) || 'workspace-write' }
     return { ...resolved, workspaceRoot: storageRoot(workspace) }
   }
+  // Two folders can open the shared board at the same instant, and the second
+  // adoption writes over the first. Union everything the adopted board holds
+  // into the file as it stands now, so neither folder's structure is lost.
+  const mergeAdoptedBoard = async (fs, target, adoptedText) => {
+    const mine = parseJson(adoptedText, null)
+    const current = parseJson(await fs.readText(target), null)
+    if (!mine || !current) return
+    const out = { ...current }
+    const sameTitle = (a, b) => laneKey(a) === laneKey(b)
+    if (Array.isArray(mine.columns)) {
+      const columns = Array.isArray(current.columns) ? [...current.columns] : []
+      const ids = new Set(columns.map((c) => c && c.id))
+      for (const col of mine.columns) {
+        if (!col || ids.has(col.id) || columns.some((c) => sameTitle(c, col))) continue
+        columns.push(col)
+        ids.add(col.id)
+      }
+      out.columns = columns
+    }
+    if (Array.isArray(mine.labels)) {
+      const labels = Array.isArray(current.labels) ? [...current.labels] : []
+      const names = new Set(labels.map((l) => String((l && l.name) || '').toLowerCase()))
+      for (const label of mine.labels) {
+        const name = String((label && label.name) || '').toLowerCase()
+        if (!name || names.has(name)) continue
+        labels.push(label)
+        names.add(name)
+      }
+      out.labels = labels
+    }
+    if (Array.isArray(mine.cards)) {
+      const cards = Array.isArray(current.cards) ? [...current.cards] : []
+      const ids = new Set(cards.map((c) => c && c.id))
+      for (const card of mine.cards) {
+        if (!card || ids.has(card.id)) continue
+        cards.push(card)
+        ids.add(card.id)
+      }
+      out.cards = cards
+    }
+    if (Array.isArray(mine.activities)) {
+      const activities = Array.isArray(current.activities) ? [...current.activities] : []
+      const ids = new Set(activities.map((ev) => ev && ev.id))
+      for (const ev of mine.activities) {
+        if (!ev || ids.has(ev.id)) continue
+        activities.push(ev)
+        ids.add(ev.id)
+      }
+      out.activities = activities.slice(-ACTIVITY_LIMIT)
+    }
+    if (!out.settings && mine.settings) out.settings = mine.settings
+    const changed = out.columns?.length !== current.columns?.length
+      || out.labels?.length !== current.labels?.length
+      || out.cards?.length !== current.cards?.length
+      || out.activities?.length !== current.activities?.length
+    if (!changed) return
+    await fs.writeText(target, JSON.stringify(out), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
+  }
   const resolveFile = async (workspace) => {
     const fs = getFs()
     if (!fs) return null
@@ -597,19 +655,11 @@ export function apply(ctx) {
               if (stillMissing) {
                 await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
                 // A racing writer can still win between the write and the read
-                // below; merging the cards the adopted board holds into whatever
-                // the shared file now says makes the last writer keep both.
+                // below. Re-read the file and union the whole board — cards,
+                // columns, labels, the activity log and settings — so the folder
+                // that lands second keeps what the first one already stored.
                 try {
-                  const mine = parseJson(text, null)
-                  const theirs = parseJson(await fs.readText(target), null)
-                  if (mine && theirs && Array.isArray(mine.cards) && Array.isArray(theirs.cards)) {
-                    const known = new Set(theirs.cards.map((c) => c && c.id))
-                    const missing = mine.cards.filter((c) => c && !known.has(c.id))
-                    if (missing.length) {
-                      theirs.cards = [...theirs.cards, ...missing]
-                      await fs.writeText(target, JSON.stringify(theirs), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
-                    }
-                  }
+                  await mergeAdoptedBoard(fs, target, text)
                 } catch {
                   // The adopted board is already on disk; a failed merge only
                   // means the racing writer's copy stands, not that this one lost.
