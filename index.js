@@ -309,7 +309,9 @@ export function apply(ctx, config = {}) {
       const scoped = found ? hub.get(found) : null
       if (scoped) return scopeOfCompany(scoped)
     }
-    return scopeOf(candidate) ?? ambientScope()
+    // No ambient guess: inheriting the last board agent's workspace would let a
+    // call, or the guard that screens it, act on a workspace it never named.
+    return scopeOf(candidate)
   }
 
   /** The configuration that governs `agent`, or the deployment defaults. */
@@ -778,7 +780,14 @@ export function apply(ctx, config = {}) {
       park(event, payload, null)
       return null
     }
-    return storage.run(scope, () => handler(...args))
+    try {
+      return storage.run(scope, () => handler(...args))
+    } catch (error) {
+      // Same rule as a lifecycle handler: a store write failure is recorded,
+      // not thrown back into the host's emitter.
+      park(event, payload, error)
+      return null
+    }
   })
 
   const scopedOn = (event, handler, { needsWorkspace = !LIFECYCLE_EVENTS.has(event) } = {}) => (
