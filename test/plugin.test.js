@@ -466,6 +466,9 @@ test('raw spawns are refused before they can create a third worker', async () =>
 
 test('the HTTP route serves state and applies a config write', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const call = (method, url, body) => new Promise((resolve, reject) => {
     const req = {
@@ -508,6 +511,9 @@ test('the HTTP route serves state and applies a config write', async () => {
 
 test('the board write routes refuse a request they cannot act on', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const call = (method, url, body) => new Promise((resolve, reject) => {
     const req = {
@@ -539,9 +545,20 @@ test('the board write routes refuse a request they cannot act on', async () => {
   assert.equal(long.status, 400)
   assert.match(long.body.error, /2000 characters/)
 
+  // With a session bound, the sync is a normal call; without one the panel is
+  // told to open a Director turn instead of being silently pointed at a folder.
   const sync = await call('POST', '/sutra-orchestra/api/board/sync')
-  assert.equal(sync.status, 400)
-  assert.match(sync.body.error, /no live agent/)
+  assert.equal(sync.status, 200)
+  assert.equal(sync.body.ok, true)
+})
+
+test('the panel refuses a board request while no Director turn is open', async () => {
+  const { state } = harness()
+  const route = state.routes[0]
+  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+  await route.handler({ method: 'POST', url: '/sutra-orchestra/api/board/sync' }, response)
+  assert.equal(response.statusCode, 400)
+  assert.match(JSON.parse(response.body).error, /no live agent/)
 })
 
 test('the board answers as soon as a session starts, before any Director tool runs', async () => {
@@ -708,8 +725,9 @@ test('a finished task is never reopened by a stale card', async () => {
 test('a mirror failure keeps an existing blocker and reports kanban/failed once', async () => {
   const { state } = harness({ failTools: ['kanban_add_card'] })
   const task = toolOf(state, 'director_task')
-  // No agent in the exec context: the create-time mirror is skipped, so only the
-  // explicit sync below can fail.
+  // The create-time mirror fails too, because the tool is broken from the
+  // start. Every mirror attempt owns its own report; one attempt must never
+  // report twice.
   const created = await task.execute({ action: 'create', subject: 'Blocked mirror' })
   // addTask starts every card without a blocker, so the CEO has to set one.
   await task.execute({ action: 'update', id: created.id, blocker: 'waiting on review' })
@@ -720,18 +738,22 @@ test('a mirror failure keeps an existing blocker and reports kanban/failed once'
   assert.match(after.blocker, /waiting on review/, 'the real blocker survives the mirror failure')
   assert.match(after.blocker, /kanban-mirror/, 'the mirror failure is appended, not substituted')
   const route = state.routes[0]
-  const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
-  const request = { method: 'GET', url: '/sutra-orchestra/api/state' }
-  await route.handler(request, response)
-  let payload
-  try {
-    payload = JSON.parse(response.body)
-  } catch {
-    assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+  const readFailed = async () => {
+    const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
+    await route.handler({ method: 'GET', url: '/sutra-orchestra/api/state' }, response)
+    let payload
+    try {
+      payload = JSON.parse(response.body)
+    } catch {
+      assert.fail(`the state route answered invalid JSON: ${response.body.slice(0, 200)}`)
+    }
+    return payload.events.filter(event => event.type === 'kanban/failed')
   }
-  const failed = payload.events.filter(event => event.type === 'kanban/failed')
-  assert.equal(failed.length, 1, 'the bridge reports the failure exactly once')
-  assert.match(failed[0].detail ?? failed[0].note ?? JSON.stringify(failed[0]), /kanban_add_card is unavailable/)
+  const failed = await readFailed()
+  assert.equal(failed.length, 2, 'each mirror attempt — create and explicit sync — reports once')
+  for (const event of failed) {
+    assert.match(event.detail ?? event.note ?? JSON.stringify(event), /kanban_add_card is unavailable/)
+  }
 })
 
 test('a successful sync clears a stale kanban-mirror blocker and keeps a real one', async () => {
@@ -783,6 +805,9 @@ test('the improve tool lists, reviews and refuses a policy change', async () => 
 
 test('the API rejects a body that is not a JSON object', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   const request = async body => {
@@ -801,6 +826,9 @@ test('the API rejects a body that is not a JSON object', async () => {
 
 test('the state route carries kanban and improvement sections', async () => {
   const { state } = harness()
+  // The panel is a view onto one workspace, so it needs a live session: the
+  // page binds when its session starts, before any Director tool runs.
+  state.handlers.get('agent/created')({ agent: sessionAgent('session-http'), source: 'user' })
   const route = state.routes[0]
   const response = { statusCode: 0, body: '', setHeader() {}, end(body) { this.body = body } }
   await route.handler({ method: 'GET', url: '/sutra-orchestra/api/state' }, response)

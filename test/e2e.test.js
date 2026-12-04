@@ -20,8 +20,13 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { createCompany, writeJson } from '../lib/core.js'
 import { hasAllowance } from '../lib/release.js'
+import { workspaceId } from '../lib/workspace.js'
 
 const homes = []
+// The folder the fake session works in; `harness()` sets it per test.
+let currentWorkspace = null
+// Where the plugin keeps this workspace's execution state (tasks, allowances).
+let currentStore = null
 after(() => {
   for (const home of homes) rmSync(home, { recursive: true, force: true })
 })
@@ -32,6 +37,8 @@ function harness() {
   const home = mkdtempSync(join(tmpdir(), 'director-e2e-'))
   const workspace = mkdtempSync(join(tmpdir(), 'director-e2e-ws-'))
   homes.push(home, workspace)
+  currentWorkspace = workspace
+  currentStore = null
   // The roster is materialized first, then every fake agent is pinned to this
   // workspace: a worker's goal file belongs to the workspace it reports against,
   // never to the process that runs the tests.
@@ -100,7 +107,8 @@ function harness() {
       },
     },
   }
-  apply(ctx, { home })
+  const plugin = apply(ctx, { home })
+  currentStore = plugin.hub.homeOf(workspaceId(workspace))
   return { state, home, workspace }
 }
 
@@ -159,7 +167,10 @@ function toolOf(state, name) {
   return definition
 }
 
-const sessionAgent = (id = 'session-e2e') => ({ id: `agent-${id}`, session: { id } })
+const sessionAgent = (id = 'session-e2e') => ({
+  id: `agent-${id}`,
+  session: { id, header: { cwd: currentWorkspace } },
+})
 
 const execOf = id => ({ agent: sessionAgent(id), signal: new AbortController().signal })
 
@@ -256,7 +267,7 @@ test('one card walks implement, verify, review, merge and Done with no CEO turn'
   task = await waitFor(taskNow, atStage('merge'), 'the merge stage')
   assert.match(task.assignee, /^coder/)
   assert.equal(task.flow.allowanceHeadSha, HEAD, 'the allowance is pinned to the reviewed head')
-  assert.equal(hasAllowance(home, 99), true, 'the review wrote a merge allowance')
+  assert.equal(hasAllowance(currentStore, 99), true, 'the review wrote a merge allowance')
   assert.match(task.brief, /gh pr view 99 --json headRefOid/, 'the merge stage is told to re-check the head')
 
   report(task.assignee.split(':')[1], `Head verified at ${HEAD}.\n${PR}\nMERGED ${MERGE}`)
@@ -264,7 +275,7 @@ test('one card walks implement, verify, review, merge and Done with no CEO turn'
   assert.equal(task.mergeCommit, MERGE, 'the merge commit comes from the GitHub answer, not the report')
   assert.equal(task.prUrl, PR)
   assert.equal(task.blocker, null)
-  assert.equal(hasAllowance(home, 99), false, 'the allowance is spent by the verified merge')
+  assert.equal(hasAllowance(currentStore, 99), false, 'the allowance is spent by the verified merge')
   assert.ok(
     state.commands.includes('gh pr view 99 --json state,mergeCommit,headRefOid'),
     'the merge was proven with gh pr view, not trusted from the report',
@@ -318,7 +329,7 @@ test('a review PASS without a pull-request comment is held, and a matching DIREC
   const held = await waitFor(walked.taskNow, now => now.status === 'BLOCKED', 'the held review')
   assert.equal(held.flow.stage, 'review', 'the card stays on the review stage')
   assert.match(held.blocker, /never explained/, 'the blocker says why the card cannot merge')
-  assert.equal(hasAllowance(home, 99), false, 'a silent review writes no allowance')
+  assert.equal(hasAllowance(currentStore, 99), false, 'a silent review writes no allowance')
 
   // Scenario two: the reviewer said nothing, but GitHub reports a comment by the
   // worker that names this card; the card is not blocked on a fact GitHub knows.
@@ -348,7 +359,7 @@ test('a review PASS without a pull-request comment is held, and a matching DIREC
   ].join('\n'))
   const advanced = await waitFor(walked.taskNow, atStage('merge'), 'the merge stage after the GitHub lookup')
   assert.equal(advanced.prComment, explained, 'the comment found on GitHub is recorded on the card')
-  assert.equal(hasAllowance(home, 99), true, 'the matching comment lets the allowance be written')
+  assert.equal(hasAllowance(currentStore, 99), true, 'the matching comment lets the allowance be written')
 })
 
 test('a merge GitHub records at a different head is held without a mergeCommit', async () => {
@@ -372,7 +383,7 @@ test('a merge GitHub records at a different head is held without a mergeCommit',
     'DIRECTOR-VERDICT: PASS',
   ].join('\n'))
   const mergeStage = await waitFor(taskNow, atStage('merge'), 'the merge stage')
-  assert.equal(hasAllowance(home, 99), true, 'the reviewed head is pinned before the merge runs')
+  assert.equal(hasAllowance(currentStore, 99), true, 'the reviewed head is pinned before the merge runs')
 
   // The pull request merged a commit the reviewer never read. The MERGED line
   // is the worker's claim; GitHub's head is the fact that contradicts it.
@@ -390,7 +401,7 @@ test('a merge GitHub records at a different head is held without a mergeCommit',
   assert.equal(held.status, 'REVIEW_REQUIRED')
   assert.ok(!held.mergeCommit, 'no merge commit is recorded from a mismatched head')
   assert.match(held.blocker, new RegExp(`merged from ${moved}, not the reviewed ${HEAD}`))
-  assert.equal(hasAllowance(home, 99), true, 'the allowance is only spent by a verified merge')
+  assert.equal(hasAllowance(currentStore, 99), true, 'the allowance is only spent by a verified merge')
 })
 
 test('an implement FAIL hands the card to a repair round on the coder, then PASS returns to verify', async () => {

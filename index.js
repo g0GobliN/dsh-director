@@ -66,6 +66,26 @@ function textOf(content) {
     .join('\n')
 }
 
+/**
+ * The directory a live agent works in. The host exposes it on the agent
+ * record and on its session header depending on how the agent was created
+ * (root, subagent, restored session), so every shape the host documents is
+ * accepted here. A missing cwd is null: the caller refuses rather than falling
+ * back to the plugin's own working directory.
+ */
+function cwdOfAgent(agent) {
+  for (const candidate of [
+    agent?.cwd,
+    agent?.workspaceRoot,
+    agent?.workspace?.root,
+    agent?.session?.header?.cwd,
+    agent?.session?.cwd,
+  ]) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  return null
+}
+
 function sessionIdOf(agent) {
   for (const candidate of [agent?.session?.id, agent?.sessionId, agent?.id]) {
     if (typeof candidate === 'string' && candidate.length > 0) return candidate
@@ -204,11 +224,25 @@ export function apply(ctx, config = {}) {
   const ceoBySession = new Map()
   const ceoAgent = () => company.getAgent('ceo')
 
+  /** The directory persisted for a specialist in the shared roster, if any. */
+  const cwdOfRoster = id => {
+    if (typeof id !== 'string' || id.length === 0) return null
+    try {
+      const record = hub.global().getAgent(id)
+      return typeof record?.cwd === 'string' && record.cwd.trim().length > 0 ? record.cwd.trim() : null
+    } catch {
+      return null
+    }
+  }
+
   /** Resolve the workspace a live agent belongs to, or null when it cannot be. */
   const workspaceOf = agent => {
     if (!agent) return null
     try {
-      return hub.resolve({ cwd: agent.cwd ?? null, sessionId: sessionIdOf(agent) })
+      // A live agent object does not always carry a directory (a child that
+      // reports by id does not). The roster record the plugin persists for that
+      // specialist does, so it is the second authority — never process.cwd().
+      return hub.resolve({ cwd: cwdOfAgent(agent) ?? cwdOfRoster(agent?.id), sessionId: sessionIdOf(agent) })
     } catch {
       return null
     }
@@ -1542,8 +1576,10 @@ export function apply(ctx, config = {}) {
       const moved = []
       for (const task of company.listTasks()) {
         // A running task owns its column, and a finished one is history: a
-        // stale card must never reopen work the record already closed.
-        if (!task.kanbanCardId || ['RUNNING', 'COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status)) continue
+        // stale card must never reopen work the record already closed. A card
+        // waiting on review is a claim on a human decision, so a card left in
+        // Todo must not drag it back into the queue either.
+        if (!task.kanbanCardId || ['RUNNING', 'REVIEW_REQUIRED', 'PR_OPEN', 'COMPLETED', 'CANCELLED', 'FAILED'].includes(task.status)) continue
         const card = cards.find(item => item?.id === task.kanbanCardId)
         if (!card) continue
         const title = String(titles.get(card.columnId) ?? '').trim()
@@ -2301,6 +2337,12 @@ export function apply(ctx, config = {}) {
     const agent = boardAgentFor(req) ?? kanbanAgent ?? null
     const scope = (agent ? scopeOf(agent) : null) ?? ambientScope()
     if (!scope) {
+      // No agent at all is the ordinary "no Director turn opened yet" case, so
+      // the panel is told that instead of a workspace error it cannot act on.
+      if (!agent) {
+        const refusal = boardRefusal(req)
+        return json(res, refusal.status, { ok: false, ...refusal.body })
+      }
       return json(res, 409, {
         ok: false,
         error: 'workspace-unresolved',
