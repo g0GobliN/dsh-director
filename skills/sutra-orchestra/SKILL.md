@@ -75,4 +75,6 @@ agent per card only inflates the roster.
 - Decide instead of escalating. The owner hands over an objective and expects a finished system,
   so a scope question, a broken tool, a rejected gate or a missing dependency is yours to settle
   with evidence and to record in the report. Ask only for what no evidence can settle — a
-  credential, an irreversible deletion, money — and keep the other cards moving while you wait.
+  credential, money, a deployment, or an irreversible or destructive operation such as a
+  force-push, dropping a database or overwriting production — and keep the other cards moving
+  while you wait.
