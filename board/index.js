@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { matchCardSearch } from './search.js'
 import * as workflowPlugin from './workflow/index.js'
 
@@ -937,10 +937,17 @@ export function apply(ctx) {
   const REPO_MARKER = /\bRepo[ \t]+(\S+)/g
   const normalizedRoot = (value) => {
     const text = String(value == null ? '' : value).trim()
-    if (!text.startsWith('/')) return null
+    if (!text || !isAbsolute(text)) return null
     let out = resolve(text)
-    while (out.length > 1 && out.endsWith('/')) out = out.slice(0, -1)
+    while (out.length > 1 && /[\\/]$/.test(out)) out = out.slice(0, -1)
     return out
+  }
+  // A path is "inside" a root when the relative path neither climbs out nor
+  // reaches another drive; comparing path.relative keeps this separator-aware.
+  const withinRoot = (candidate, root) => {
+    if (candidate === root) return true
+    const rel = relative(root, candidate)
+    return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
   }
   const repoMarkers = (card) => {
     const text = [card && card.title, card && card.note, card && card.description]
@@ -1006,9 +1013,7 @@ export function apply(ctx) {
     if (resolved.length === 0) return { destination: null, reason: 'repository-path-unreadable:' + markers.join(',') }
     if (resolved.length > 1) return { destination: null, reason: 'multiple-repositories:' + resolved.join(',') }
     const candidate = resolved[0]
-    const matches = [...roots.values()].filter(
-      (entry) => candidate === entry.root || candidate.startsWith(entry.root + '/'),
-    )
+    const matches = [...roots.values()].filter((entry) => withinRoot(candidate, entry.root))
     if (matches.length === 0) return { destination: null, reason: 'repository-not-known:' + candidate }
     // The longest matching root wins, so a workspace nested inside another
     // keeps its own cards; only a tie between two identities is ambiguous.
@@ -1120,7 +1125,7 @@ export function apply(ctx) {
       text = readFileSync(source, 'utf8')
     } catch (err) {
       if (isNotFound(err)) return { ran: false, reason: 'no-legacy-board' }
-      console.log('dsh-kanban: Legacy board could not be read: ' + ((err && err.message) || err))
+      console.log('dsh-kanban: Legacy board was not read (' + ((err && err.code) || 'error') + '); the pass will retry.')
       return { ran: false, reason: 'legacy-board-unreadable' }
     }
     if (!text.trim()) return { ran: false, reason: 'legacy-board-empty' }
@@ -1141,19 +1146,34 @@ export function apply(ctx) {
       console.log('dsh-kanban: Legacy board kept: no workspace roots are known yet.')
       return { ran: false, reason: 'no-workspace-roots' }
     }
-    const routed = (journal && journal.routed) || {}
+    const recorded = journal && journal.source === source && journal.routed ? journal.routed : {}
+    const routed = { ...recorded }
     const byDestination = new Map()
     const quarantine = []
+    let alreadyRouted = 0
     for (const card of legacy.cards) {
-      const decision = routeLegacyCard(card, roots)
+      // A resumed pass trusts the decision it journalled last time and skips a
+      // card that already reached its destination, so a crash between the
+      // merge and the rename cannot re-route or re-merge anything.
+      const prior = recorded[card.id]
+      const decision = prior && typeof prior.destination !== 'undefined'
+        ? { destination: prior.destination, reason: prior.reason }
+        : routeLegacyCard(card, roots)
       routed[card.id] = { destination: decision.destination, reason: decision.reason }
       if (!decision.destination) {
         quarantine.push({ id: card.id, reason: decision.reason })
         continue
       }
+      const target = join(storeRootForKey(decision.destination), BOARD_FILE)
+      const stored = readJsonSync(target)
+      if (stored && Array.isArray(stored.cards) && stored.cards.some((entry) => entry && entry.id === card.id)) {
+        alreadyRouted += 1
+        continue
+      }
       if (!byDestination.has(decision.destination)) byDestination.set(decision.destination, [])
       byDestination.get(decision.destination).push(card)
     }
+    void alreadyRouted
     let moved = 0
     for (const [key, cards] of byDestination) {
       moved += mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy)

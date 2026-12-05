@@ -25,7 +25,14 @@ after(() => {
   }
 })
 
-const readJson = (file) => JSON.parse(readFileSync(file, 'utf8'))
+const readJson = (file) => {
+  const text = readFileSync(file, 'utf8')
+  try {
+    return JSON.parse(text)
+  } catch (err) {
+    throw new Error('expected JSON in ' + file + ': ' + err.message)
+  }
+}
 const laneOf = (board, title) => {
   const lane = board.columns.find((column) => column.title.toLowerCase() === title.toLowerCase())
   assert.ok(lane, 'the board has a "' + title + '" list')
@@ -302,6 +309,83 @@ test('the shared board partitions by repository evidence and quarantines the res
   assert.equal(readFileSync(join(home, 'boards', 'quarantine', 'REPORT.md'), 'utf8'), snapshot.report)
   assert.equal(readFileSync(join(home, 'lanes.json'), 'utf8'), snapshot.lanes, 'lists are not rewritten with duplicates')
   assert.equal(readdirSync(home).filter((name) => name.startsWith(BOARD_FILE + '.migrated-')).length, 1)
+})
+
+test('a crashed migration resumes from its journal without duplicating a card', async () => {
+  const home = temp('director-kanban-resume-home-')
+  const dirB = temp('director-kanban-resume-b-')
+  const papers = [{ id: 'ws-resume-b', path: dirB, title: 'Resume B' }]
+  mkdirSync(join(home, 'workspaces', papers[0].id), { recursive: true })
+  writeFileSync(
+    join(home, 'workspaces', papers[0].id, 'workspace.json'),
+    JSON.stringify({ id: papers[0].id, root: dirB }),
+  )
+  const card = (id, note) => ({
+    id,
+    columnId: 'c1',
+    title: 'Card ' + id,
+    note,
+    label: null,
+    priority: 'medium',
+    dueDate: null,
+    completedAt: null,
+    createdAt: '2026-11-02T10:00:00.000Z',
+    images: [],
+    comments: [],
+  })
+  const legacy = {
+    schemaVersion: 8,
+    completedColumnId: null,
+    columns: [{ id: 'c1', title: 'Todo' }],
+    labels: [],
+    cards: [card('k-merged', 'Repo ' + dirB), card('k-left', 'no repository named here')],
+    activities: [],
+    settings: { retentionHours: 48 },
+  }
+  writeFileSync(join(home, BOARD_FILE), JSON.stringify(legacy))
+
+  // A previous pass merged k-merged, journalled the decision and crashed before
+  // renaming the source. The destination store already holds the card.
+  const storeDir = storeOf(home, papers[0].id)
+  const store = {
+    schemaVersion: 8,
+    completedColumnId: null,
+    columns: [{ id: 'c1', title: 'Todo' }],
+    labels: [],
+    cards: [card('k-merged', 'Repo ' + dirB)],
+    activities: [],
+    settings: { retentionHours: 48 },
+  }
+  mkdirSync(storeDir, { recursive: true })
+  writeFileSync(join(storeDir, BOARD_FILE), JSON.stringify(store))
+  const stamp = '2026-12-01T00-00-00-000Z'
+  writeFileSync(
+    join(home, 'boards', 'legacy-board-journal.json'),
+    JSON.stringify({
+      version: 1,
+      source: join(home, BOARD_FILE),
+      stamp,
+      routed: { 'k-merged': { destination: papers[0].id, reason: 'repository:' + dirB } },
+    }),
+  )
+
+  const { open } = rig(home, papers)
+  const board = (await open(papers[0].id).run('kanban_get')).board
+  assert.deepEqual(board.cards.map((entry) => entry.id), ['k-merged'], 'the merged card is not duplicated')
+  assert.equal(
+    readJson(join(storeDir, BOARD_FILE)).cards.filter((entry) => entry.id === 'k-merged').length,
+    1,
+    'the store still holds exactly one copy',
+  )
+  const quarantine = readJson(join(home, 'boards', 'quarantine', 'legacy-cards.json'))
+  assert.deepEqual(quarantine.cards.map((entry) => entry.id), ['k-left'], 'the remaining card is resolved on resume')
+  assert.deepEqual(
+    readdirSync(home).filter((name) => name.startsWith(BOARD_FILE + '.migrated-')),
+    [BOARD_FILE + '.migrated-' + stamp],
+    'the resume keeps the journalled stamp, so the rename happens once',
+  )
+  assert.ok(!existsSync(join(home, BOARD_FILE)))
+  assert.ok(readJson(join(home, 'boards', 'legacy-board-journal.json')).completedAt)
 })
 
 test('the live shared board partitions by its recorded repositories', async (t) => {
