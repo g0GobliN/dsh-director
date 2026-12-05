@@ -1021,12 +1021,39 @@ export function apply(ctx, config = {}) {
         // Children that died without an end event are reclaimed by their heartbeat.
         scoped.reconcileWorkers()
         // An assignment whose child stopped answering is reported, not left
-        // silent: the heartbeat is the only evidence a host without progress
-        // events gives, so WORKER_LOST is the honest outcome there.
-        for (const record of scoped.sweepAssignments()) deliverAssignment(record)
+        // silent. The host is asked first: only it can say a child is gone.
+        for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
+        // A report parked earlier is retried here: the parent session may have
+        // opened a turn since, and a parked outcome must not wait forever.
+        for (const record of scoped.undeliveredAssignments()) {
+          if (record.deliveredAt) continue
+          deliverAssignment(record)
+        }
       })
     }
   }, 60 * 1000)
+  /**
+   * What the host knows about one child. `true` alive, `false` gone, null when
+   * this host exposes no such answer — the sweep treats null as unresponsive
+   * rather than dead.
+   */
+  function hostChildIsLive(record) {
+    const childId = record?.childId ?? record?.childSessionId ?? null
+    if (!childId) return null
+    const api = ctx.subagents
+    try {
+      if (typeof api?.isLive === 'function') {
+        const verdict = api.isLive(childId)
+        return verdict === true ? true : verdict === false ? false : null
+      }
+      const list = typeof api?.list === 'function' ? api.list() : null
+      if (Array.isArray(list)) {
+        const found = list.find(child => (child?.id ?? child?.sessionId) === childId)
+        return found ? true : false
+      }
+    } catch { return null }
+    return null
+  }
   livenessTick.unref?.()
   const stopTicker = () => clearInterval(livenessTick)
   ctx.on('dispose', stopTicker)

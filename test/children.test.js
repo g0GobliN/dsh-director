@@ -235,7 +235,7 @@ test('a child disposed before it reports is CRASHED', async () => {
   assert.equal(report.assignmentId.length > 0, true)
 })
 
-test('a child that stops heartbeating is eventually WORKER_LOST, not silent', async () => {
+test('a child that stops heartbeating is reported, and only a gone child is WORKER_LOST', async () => {
   const h = harness()
   const parent = 'session-parent-lost'
   const { started } = await spawnChild(h, parent)
@@ -246,7 +246,15 @@ test('a child that stops heartbeating is eventually WORKER_LOST, not silent', as
   record.adopted = false
   store.saveAssignments()
 
-  const [lost] = store.sweepAssignments()
+  // A host that does not answer must not be read as "gone".
+  const [quiet] = store.sweepAssignments()
+  assert.equal(quiet.status, 'UNRESPONSIVE')
+
+  // A host that says the child is gone is believed.
+  const opened = store.openAssignment({ childId: 'child-lost', parentSessionId: parent, stage: 'implement' })
+  opened.lastHeartbeatAt = new Date(Date.now() - 10 * 60_000).toISOString()
+  store.saveAssignments()
+  const [lost] = store.sweepAssignments(() => false)
   assert.equal(lost.status, 'WORKER_LOST')
   hub.deliverReport({ ...lost, text: 'lost' })
   const [report] = hub.reportsFor(parent)
