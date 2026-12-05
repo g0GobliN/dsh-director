@@ -87,7 +87,8 @@ test('review turns a failed task into an applied lesson', () => {
 
 test('review proposes raising the limit only when the queue is saturated', () => {
   const { company, improver } = fixture({ maxWorkers: 1 })
-  company.acquire({ agentId: 'coder', taskId: 'busy', sessionId: 's1' })
+  const busy = company.addTask({ subject: 'Running work', status: 'RUNNING' }, 'ceo')
+  company.acquire({ agentId: 'coder', taskId: busy.id, sessionId: 's1' })
   const queued = company.addTask({ subject: 'Queued work' }, 'ceo')
   company.updateTask(queued.id, { status: 'QUEUED' }, 'ceo')
   const created = improver.review()
