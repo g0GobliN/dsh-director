@@ -1299,12 +1299,10 @@ export function apply(ctx) {
       // the decision and the merge must route the card from evidence again.
       const priorSettled = prior && (prior.merged === true || (prior.destination === null && heldQuarantine.has(card.id)))
       // The journal stores the key of the store that took the card, so that key
-      // is used as written. A raw workspace id (a journal edited by hand, or an
-      // earlier build) is normalised only when no store exists under that name.
+      // is used exactly as written: re-deriving it could send a resumed card to
+      // a different directory, and the store is recreated from the plan anyway.
       const priorDestination = priorSettled && typeof prior.destination === 'string' && prior.destination
-        ? existsSync(storeRootForKey(prior.destination))
-          ? prior.destination
-          : workspaceKey({ id: prior.destination })
+        ? prior.destination
         : priorSettled && prior.destination === null ? null : undefined
       const decision = priorDestination !== undefined
         ? { destination: priorDestination, reason: prior.reason }
