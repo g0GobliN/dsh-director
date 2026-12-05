@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULT_CONFIG, resolveHome } from './lib/core.js'
+import { ASSIGNMENT_OUTCOMES, DEFAULT_CONFIG, resolveHome } from './lib/core.js'
 import { WorkspaceHub, createCompanyFacade } from './lib/hub.js'
 import { repositoryRootOf, WorkspaceIdentityError } from './lib/workspace.js'
 import { parseEvidence, passingEvidence, reviewEvidence } from './lib/evidence.js'
@@ -64,6 +64,56 @@ function textOf(content) {
     })
     .filter(Boolean)
     .join('\n')
+}
+
+// The host names a terminal run with one of its own stop reasons. Each maps to
+// a distinct Director outcome: the CEO treats a refusal (a decision it must
+// make) differently from a crash or a timeout.
+const STOP_REASON_OUTCOME = Object.freeze({
+  completed: 'COMPLETED',
+  error: 'FAILED',
+  aborted: 'CANCELLED',
+  'max-tokens': 'TIMED_OUT',
+  refusal: 'BLOCKED',
+})
+
+const OUTCOME_MARKER = /\bDIRECTOR-OUTCOME:\s*([A-Z_]+)\b/
+
+/**
+ * The outcome a host lifecycle event proves. The child may override it with a
+ * marker in its last message (`DIRECTOR-OUTCOME: WAITING_EXTERNAL`), because
+ * only the child knows that it stopped on purpose to wait for someone else.
+ */
+function outcomeFromRun(info, fallback = 'FAILED') {
+  const text = textOf(info?.lastAssistantMessage)
+  const marked = OUTCOME_MARKER.exec(text)?.[1]
+  if (marked && ASSIGNMENT_OUTCOMES.includes(marked)) return marked
+  if (info?.timedOut === true || info?.timeout === true) return 'TIMED_OUT'
+  if (info?.cancelled === true || info?.aborted === true) return 'CANCELLED'
+  const reason = String(info?.stopReason ?? info?.status ?? '').toLowerCase()
+  return STOP_REASON_OUTCOME[reason] ?? fallback
+}
+
+/** The report a CEO receives for one assignment. */
+function assignmentReportText(record) {
+  const lines = [
+    `DIRECTOR-OUTCOME: ${record.status}`,
+    `Assignment ${record.assignmentId} ended ${record.status}.`,
+    `- workspace: ${record.workspaceId ?? 'unknown'}`,
+    `- task: ${record.taskId ?? 'none'}`,
+    `- card: ${record.cardId ?? 'none'}`,
+    `- agent: ${record.assignedAgentId ?? 'unknown'}`,
+    `- stage: ${record.stage ?? 'none'}`,
+    `- attempt: ${record.attempt ?? 1}`,
+    `- child: ${record.childSessionId ?? record.childId ?? 'unknown'}`,
+    `- parent session: ${record.parentSessionId ?? 'unknown'}`,
+    `- started: ${record.startedAt ?? 'unknown'}`,
+    `- settled: ${record.settledAt ?? 'unknown'}`,
+  ]
+  if (record.stopReason) lines.push(`- host stop reason: ${record.stopReason}`)
+  if (record.blocker) lines.push(`- blocker: ${record.blocker}`)
+  lines.push('', record.report || '(the child left no report text)')
+  return lines.join('\n')
 }
 
 /**
@@ -753,6 +803,51 @@ export function apply(ctx, config = {}) {
     }, 'plugin')
   }
 
+  /**
+   * Deliver one settled assignment to the session that spawned the child.
+   * `hub.deliverReport` writes the report first and parks it when the parent
+   * cannot be placed, so a failure here cannot lose the outcome. A duplicate
+   * lifecycle event never reaches this function because settling is once-only.
+   */
+  const deliverAssignment = record => {
+    if (!record) return null
+    const text = assignmentReportText(record)
+    const delivered = hub.deliverReport({ ...record, text })
+    if (delivered?.ok) company.markAssignmentDelivered(record.assignmentId)
+    // The CEO session is told through the host's own channel when it is live. A
+    // host without that API still has the durable report, which is the record.
+    const parent = ceoBySession.get(record.parentSessionId) ?? null
+    const send = ctx.subagents?.sendMessage
+    // One notice per assignment: a parked report retried on the next tick finds
+    // the marker set and stays quiet.
+    if (delivered?.ok && record.notifiedAt !== true && parent && typeof send === 'function') {
+      company.markAssignmentNotified(record.assignmentId)
+      try {
+        Promise.resolve(send.call(ctx.subagents, parent, record.parentSessionId, [{ type: 'text', text }], { delivery: 'parent' }))
+          .catch(error => company.logEvent('report/notify-failed', {
+            assignmentId: record.assignmentId,
+            parentSessionId: record.parentSessionId,
+            error: String(error?.message ?? error),
+          }, 'controller'))
+      } catch (error) {
+        company.logEvent('report/notify-failed', {
+          assignmentId: record.assignmentId,
+          parentSessionId: record.parentSessionId,
+          error: String(error?.message ?? error),
+        }, 'controller')
+      }
+    }
+    company.logEvent('assignment/reported', {
+      assignmentId: record.assignmentId,
+      status: record.status,
+      parentSessionId: record.parentSessionId,
+      placed: delivered?.ok === true,
+      parked: delivered?.parked === true,
+      duplicate: delivered?.duplicate === true,
+    }, 'controller')
+    return delivered
+  }
+
   // Always runs. The handler is invoked whether or not a workspace resolves, and
   // a failure — including one inside a resolved scope — is recorded and parked so
   // it can be replayed, never rethrown into the host's emitter (a slot would stay
@@ -853,6 +948,29 @@ export function apply(ctx, config = {}) {
   scopedOn('agent/disposed', ({ agent }) => {
     if (!agent) return
     const sessionId = sessionIdOf(agent)
+    // A disposed child that never emitted `subagent/end` crashed: the host
+    // removed it without a terminal run result. Some hosts dispose just before
+    // the final run result arrives, so the settlement waits one turn of the
+    // loop and a racing `subagent/end` wins; settling is once-only, so a late
+    // dispose finds nothing left to report.
+    const disposeTimer = setTimeout(() => {
+      try {
+        const record = company.assignmentForChild(agent.id, sessionId)
+        if (!record) return
+        // A dispose can overtake a child that is still finishing; only the host
+        // can say it is gone, and only a missing answer settles it as crashed.
+        if (hostChildIsLive(record) === true) return
+        const settled = company.settleAssignment({ assignmentId: record.assignmentId }, {
+          status: 'CRASHED',
+          blocker: 'the child was disposed before reporting an outcome',
+          stopReason: 'disposed',
+        })
+        deliverAssignment(settled)
+      } catch (error) {
+        hub.logEvent('assignment/dispose-unresolved', { sessionId, error: String(error?.message ?? error) }, 'plugin')
+      }
+    }, 250)
+    disposeTimer.unref?.()
     forgetBoardAgent(agent)
     ceoBySession.delete(sessionId)
   }, { needsWorkspace: false })
@@ -873,6 +991,8 @@ export function apply(ctx, config = {}) {
   // listener keeps that heartbeat fresh whenever a host does emit progress.
   scopedOn('subagent/progress', info => {
     // Not every host emits progress; when one does, it proves the child is alive.
+    const progress = company.assignmentForProgress(info)
+    if (progress) company.heartbeatAssignment(progress.childId, progress.childSessionId)
     const worker = workerForEvent(info)
     if (!worker) return
     company.heartbeat(worker.id)
@@ -911,18 +1031,64 @@ export function apply(ctx, config = {}) {
         }
         // Children that died without an end event are reclaimed by their heartbeat.
         scoped.reconcileWorkers()
+        // An assignment whose child stopped answering is reported, not left
+        // silent. The host is asked first: only it can say a child is gone.
+        for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
+        // A parked report is retried here and consumed on success: the parked
+        // copy is the record, so a delivery removes it instead of leaving a
+        // second one behind.
+        // The parked copy is taken before the attempt and put back only when
+        // the attempt failed: a retry that keeps the file would re-report on
+        // every tick.
+        for (const report of scoped.parkedReports()) {
+          scoped.dropParkedReport(report.assignmentId)
+          const outcome = deliverAssignment(report)
+          if (!outcome?.ok) hub.parkReport(report)
+        }
       })
     }
   }, 60 * 1000)
+  /**
+   * What the host knows about one child. `true` alive, `false` gone, null when
+   * this host exposes no such answer — the sweep treats null as unresponsive
+   * rather than dead.
+   */
+  function hostChildIsLive(record) {
+    const childId = record?.childId ?? record?.childSessionId ?? null
+    if (!childId) return null
+    const api = ctx.subagents
+    try {
+      if (typeof api?.isLive === 'function') {
+        const verdict = api.isLive(childId)
+        return verdict === true ? true : verdict === false ? false : null
+      }
+      const list = typeof api?.list === 'function' ? api.list() : null
+      if (Array.isArray(list)) {
+        const found = list.find(child => (child?.id ?? child?.sessionId) === childId)
+        return found ? true : false
+      }
+    } catch { return null }
+    return null
+  }
   livenessTick.unref?.()
   const stopTicker = () => clearInterval(livenessTick)
   ctx.on('dispose', stopTicker)
   ctx.effect(() => stopTicker)
 
   scopedOn('subagent/end', info => {
+    const report = textOf(info.lastAssistantMessage)
+    const status = outcomeFromRun(info)
+    // Settle before touching the task: the assignment record is the durable
+    // fact, and settling exactly once is what keeps the report single.
+    const settled = company.settleAssignment(eventChildId(info), {
+      status,
+      report: report || null,
+      blocker: status === 'COMPLETED' ? null : `worker stopped: ${status}`,
+      stopReason: info.stopReason ?? null,
+    })
+    if (settled) deliverAssignment(settled)
     const worker = workerForEvent(info)
     if (!worker) return
-    const report = textOf(info.lastAssistantMessage)
     if (worker.taskId) {
       const task = company.getTask(worker.taskId)
       if (task) {
@@ -1057,6 +1223,20 @@ export function apply(ctx, config = {}) {
       company.releaseClaim(task.id, claimLock)
       return { queued: true, reason: reservation.reason, slots: reservation.slots, task }
     }
+    // Ownership is written before the child exists: a host restart or a crash
+    // between these lines still knows which session this assignment reports to.
+    const assignment = company.openAssignment({
+      taskId: task.id,
+      cardId: task.kanbanCardId ?? null,
+      parentSessionId: sessionIdOf(parentAgent),
+      parentCeoId: parentAgent?.id ?? null,
+      assignedAgentId: agent.id,
+      assignedAgentName: agent.name,
+      stage: task.flow?.stage ?? null,
+      attempt: (task.attempts ?? 0) + 1,
+      claimId: claimLock,
+      workerId: reservation.worker.id,
+    })
     company.updateTask(task.id, { status: 'RUNNING', assignee: agent.id, attempts: (task.attempts ?? 0) + 1 }, 'ceo')
     try {
       const started = await startWorkerChild(subagents, {
@@ -1070,6 +1250,7 @@ export function apply(ctx, config = {}) {
         ...(model.options === undefined ? {} : { agentOptions: model.options }),
       })
       company.attachChild(reservation.worker.id, started.childId)
+      company.attachAssignmentChild(assignment.assignmentId, started.childId, started.sessionId ?? null)
       // Durable outside the workspace store: a host event names the child, not
       // the store, and it may arrive after the worker was released.
       hub.rememberChild(started.childId, company.workspace)
@@ -1086,6 +1267,15 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       company.releaseClaim(task.id, claimLock)
       company.release(reservation.worker.id, { status: 'failed' })
+      // The child never started, but the assignment was opened before the
+      // attempt: settle it so the CEO is told the start failed.
+      const failed = company.settleAssignment({ assignmentId: assignment.assignmentId }, {
+        status: 'FAILED',
+        blocker: String(error?.message ?? error),
+        report: String(error?.message ?? error),
+        stopReason: 'error',
+      })
+      if (failed) deliverAssignment(failed)
       company.updateTask(task.id, { status: 'FAILED', blocker: String(error?.message ?? error) }, 'controller', claimLock)
       throw error
     }
