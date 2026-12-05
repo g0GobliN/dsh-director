@@ -1279,6 +1279,13 @@ export function apply(ctx) {
       return { ran: false, reason: 'no-workspace-roots' }
     }
     const recorded = journal && journal.source === source && journal.routed ? journal.routed : {}
+    // A card is only settled in the quarantine when that store already holds it:
+    // a crash between the decision and the write must route the card again.
+    const heldQuarantine = new Set(
+      ((await readJsonAsync(join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)))?.cards ?? []).map(
+        (card) => card && card.id,
+      ),
+    )
     const routed = { ...recorded }
     const byDestination = new Map()
     const quarantine = []
@@ -1290,11 +1297,14 @@ export function apply(ctx) {
       const prior = recorded[card.id]
       // A decision is trusted only once its merge is recorded: a crash between
       // the decision and the merge must route the card from evidence again.
-      const priorSettled = prior && (prior.merged === true || prior.destination === null)
-      // The journal stores the already-computed store key. Normalizing it again
-      // is idempotent for such a key and repairs a raw id written by hand.
+      const priorSettled = prior && (prior.merged === true || (prior.destination === null && heldQuarantine.has(card.id)))
+      // The journal stores the key of the store that took the card, so that key
+      // is used as written. A raw workspace id (a journal edited by hand, or an
+      // earlier build) is normalised only when no store exists under that name.
       const priorDestination = priorSettled && typeof prior.destination === 'string' && prior.destination
-        ? workspaceKey({ id: prior.destination })
+        ? existsSync(storeRootForKey(prior.destination))
+          ? prior.destination
+          : workspaceKey({ id: prior.destination })
         : priorSettled && prior.destination === null ? null : undefined
       const decision = priorDestination !== undefined
         ? { destination: priorDestination, reason: prior.reason }
