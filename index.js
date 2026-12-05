@@ -818,7 +818,10 @@ export function apply(ctx, config = {}) {
     // host without that API still has the durable report, which is the record.
     const parent = ceoBySession.get(record.parentSessionId) ?? null
     const send = ctx.subagents?.sendMessage
-    if (delivered?.ok && parent && typeof send === 'function') {
+    // One notice per assignment: a parked report retried on the next tick finds
+    // the marker set and stays quiet.
+    if (delivered?.ok && record.notifiedAt !== true && parent && typeof send === 'function') {
+      company.markAssignmentNotified(record.assignmentId)
       try {
         Promise.resolve(send.call(ctx.subagents, parent, record.parentSessionId, [{ type: 'text', text }], { delivery: 'parent' }))
           .catch(error => company.logEvent('report/notify-failed', {
@@ -954,6 +957,9 @@ export function apply(ctx, config = {}) {
       try {
         const record = company.assignmentForChild(agent.id, sessionId)
         if (!record) return
+        // A dispose can overtake a child that is still finishing; only the host
+        // can say it is gone, and only a missing answer settles it as crashed.
+        if (hostChildIsLive(record) === true) return
         const settled = company.settleAssignment({ assignmentId: record.assignmentId }, {
           status: 'CRASHED',
           blocker: 'the child was disposed before reporting an outcome',
@@ -985,7 +991,8 @@ export function apply(ctx, config = {}) {
   // listener keeps that heartbeat fresh whenever a host does emit progress.
   scopedOn('subagent/progress', info => {
     // Not every host emits progress; when one does, it proves the child is alive.
-    company.heartbeatAssignment(eventChildId(info), typeof info?.sessionId === 'string' ? info.sessionId : null)
+    const progress = company.assignmentForProgress(info)
+    if (progress) company.heartbeatAssignment(progress.childId, progress.childSessionId)
     const worker = workerForEvent(info)
     if (!worker) return
     company.heartbeat(worker.id)
@@ -1030,9 +1037,13 @@ export function apply(ctx, config = {}) {
         // A parked report is retried here and consumed on success: the parked
         // copy is the record, so a delivery removes it instead of leaving a
         // second one behind.
+        // The parked copy is taken before the attempt and put back only when
+        // the attempt failed: a retry that keeps the file would re-report on
+        // every tick.
         for (const report of scoped.parkedReports()) {
+          scoped.dropParkedReport(report.assignmentId)
           const outcome = deliverAssignment(report)
-          if (outcome?.ok) scoped.dropParkedReport(report.assignmentId)
+          if (!outcome?.ok) hub.parkReport(report)
         }
       })
     }
