@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { matchCardSearch } from './search.js'
 import * as workflowPlugin from './workflow/index.js'
 
@@ -541,19 +542,48 @@ export function apply(ctx) {
 
   // ---- Persistence target resolution ----
   const BOARD_FILE = '.dsh-kanban.json'
-  // One board by default: every folder opens the same file under the DSH home,
-  // so a list or a card is created once and is there in every folder. Set
-  // DSH_KANBAN_SCOPE=workspace to keep the old one-board-per-folder behaviour.
-  // The lists file is always shared, so a folder never opens without In PR.
+  // Lists are shared by every workspace; cards are not. The list set lives once
+  // under the DSH home, and every workspace keeps its own card store below it:
+  // boards/<workspaceKey>/.dsh-kanban.json. A card written by one workspace is
+  // never in another workspace's file, cache entry or mutation queue.
   const LANES_FILE = 'lanes.json'
+  const BOARDS_DIR = 'boards'
+  const QUARANTINE_DIR = 'quarantine'
+  const QUARANTINE_FILE = 'legacy-cards.json'
+  const QUARANTINE_REPORT = 'REPORT.md'
+  const LEGACY_JOURNAL = 'legacy-board-journal.json'
   const globalBoardDir = () => process.env.DSH_KANBAN_HOME || join(homedir(), '.dsh', 'sutra-orchestra')
-  const globalScope = () => process.env.DSH_KANBAN_SCOPE !== 'workspace'
-  const storageRoot = (workspace) => (globalScope() ? globalBoardDir() : workspace.path)
-  // The key is also the board-cache and mutation-queue key: the shared board is
-  // one entry per shared root, or two folders could mutate the same file from
-  // two cached copies at once.
-  const workspaceKey = (workspace) =>
-    globalScope() ? 'global:' + globalBoardDir() : String(workspace.id || workspace.path)
+  const boardsRoot = () => join(globalBoardDir(), BOARDS_DIR)
+  const digestOf = (value) => createHash('sha256').update(String(value)).digest('hex')
+  // 'quarantine' is a reserved directory under boards/, so a workspace whose id
+  // sanitizes to it gets a suffix instead of sharing the quarantine folder.
+  const RESERVED_KEYS = new Set([QUARANTINE_DIR])
+  const sanitizeSegment = (value) =>
+    String(value).trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[.-]+/, '').slice(0, 64)
+  // The key is the workspace's canonical identity: its id when it has one,
+  // otherwise a digest of its path. It names the card store and is also the
+  // board-cache and mutation-queue key, so two workspaces can never share a
+  // board or write the same file from two cached copies.
+  const workspaceKey = (workspace) => {
+    const id = workspace && typeof workspace.id === 'string' ? workspace.id.trim() : ''
+    if (id) {
+      const safe = sanitizeSegment(id)
+      if (safe === id && !RESERVED_KEYS.has(safe)) return safe
+      // Sanitizing is lossy, so the digest keeps two different ids apart.
+      const base = safe && !RESERVED_KEYS.has(safe) ? safe : 'ws'
+      return base + '-' + digestOf(id).slice(0, 8)
+    }
+    const raw = String((workspace && workspace.path) || '').replace(/[\\/]+$/, '')
+    let canonical = raw
+    try {
+      canonical = realpathSync(resolve(raw))
+    } catch {
+      canonical = resolve(raw)
+    }
+    return 'path-' + digestOf(canonical).slice(0, 16)
+  }
+  const storeRootForKey = (key) => join(boardsRoot(), key)
+  const storageRoot = (workspace) => storeRootForKey(workspaceKey(workspace))
   const writePolicyFor = (workspace, session) => {
     const policy = getPolicy()
     const resolved =
@@ -562,89 +592,40 @@ export function apply(ctx) {
         : { mode: (policy && policy.defaultMode) || 'workspace-write' }
     return { ...resolved, workspaceRoot: storageRoot(workspace) }
   }
-  // Two folders can open the shared board at the same instant, and the second
-  // adoption writes over the first. Union everything the adopted board holds
-  // into the file as it stands now, so neither folder's structure is lost.
-  const mergeAdoptedBoard = async (fs, target, adoptedText) => {
-    const mine = parseJson(adoptedText, null)
-    const current = parseJson(await fs.readText(target), null)
-    if (!mine || !current) return
-    const out = { ...current }
-    const sameTitle = (a, b) => laneKey(a) === laneKey(b)
-    if (Array.isArray(mine.columns)) {
-      const columns = Array.isArray(current.columns) ? [...current.columns] : []
-      const ids = new Set(columns.map((c) => c && c.id))
-      for (const col of mine.columns) {
-        if (!col || ids.has(col.id) || columns.some((c) => sameTitle(c, col))) continue
-        columns.push(col)
-        ids.add(col.id)
-      }
-      out.columns = columns
+  // The store lives in a directory this plugin creates itself, so create it
+  // before a write rather than relying on the host's fs to create parents.
+  const ensureDir = (target) => {
+    if (!target) return
+    try {
+      mkdirSync(dirname(target), { recursive: true })
+    } catch {
+      // A read-only root fails the later write with its own error.
     }
-    if (Array.isArray(mine.labels)) {
-      const labels = Array.isArray(current.labels) ? [...current.labels] : []
-      const names = new Set(labels.map((l) => String((l && l.name) || '').toLowerCase()))
-      for (const label of mine.labels) {
-        const name = String((label && label.name) || '').toLowerCase()
-        if (!name || names.has(name)) continue
-        labels.push(label)
-        names.add(name)
-      }
-      out.labels = labels
-    }
-    if (Array.isArray(mine.cards)) {
-      const cards = Array.isArray(current.cards) ? [...current.cards] : []
-      const ids = new Set(cards.map((c) => c && c.id))
-      for (const card of mine.cards) {
-        if (!card || ids.has(card.id)) continue
-        cards.push(card)
-        ids.add(card.id)
-      }
-      out.cards = cards
-    }
-    if (Array.isArray(mine.activities)) {
-      const activities = Array.isArray(current.activities) ? [...current.activities] : []
-      const ids = new Set(activities.map((ev) => ev && ev.id))
-      for (const ev of mine.activities) {
-        if (!ev || ids.has(ev.id)) continue
-        activities.push(ev)
-        ids.add(ev.id)
-      }
-      out.activities = activities.slice(-ACTIVITY_LIMIT)
-    }
-    if (!out.settings && mine.settings) out.settings = mine.settings
-    const changed = out.columns?.length !== current.columns?.length
-      || out.labels?.length !== current.labels?.length
-      || out.cards?.length !== current.cards?.length
-      || out.activities?.length !== current.activities?.length
-    if (!changed) return
-    await fs.writeText(target, JSON.stringify(out), undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
   }
   const resolveFile = async (workspace) => {
     const fs = getFs()
     if (!fs) return null
     try {
       const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
-      if (globalScope()) {
-        // First shared use adopts the board this folder already had, so moving to
-        // the shared file never hides the cards the folder was working on. Once
-        // the shared board exists it is left exactly as it is: seeding must not
-        // rewrite a board other folders are already using.
-        let exists = true
+      ensureDir(target)
+      // First use adopts the board this folder already kept beside it. The store
+      // belongs to the same workspace, so this carries the folder's own cards
+      // and can never pull in another folder's.
+      let exists = true
+      try {
+        await fs.readText(target)
+      } catch (err) {
+        if (!isNotFound(err)) throw err
+        exists = false
+      }
+      if (!exists && workspace && workspace.path) {
         try {
-          await fs.readText(target)
-        } catch (err) {
-          if (!isNotFound(err)) throw err
-          exists = false
-        }
-        if (!exists) {
-          try {
-            const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+          const local = await fs.resolve(BOARD_FILE, { cwd: workspace.path })
+          if (String(local) !== String(target)) {
             const text = await fs.readText(local)
             if (typeof text === 'string' && text.trim()) {
-              // Read the shared file again immediately before writing: another
-              // folder can create it between the check and this write, and
-              // adopting over a board that just appeared would drop its cards.
+              // Re-check right before writing: another process can create the
+              // store between the check and this write.
               let stillMissing = true
               try {
                 await fs.readText(target)
@@ -653,22 +634,12 @@ export function apply(ctx) {
                 if (!isNotFound(err2)) throw err2
               }
               if (stillMissing) {
-                await fs.writeText(target, text, undefined, undefined, writePolicyFor({ id: 'shared-board', path: globalBoardDir() }))
-                // A racing writer can still win between the write and the read
-                // below. Re-read the file and union the whole board — cards,
-                // columns, labels, the activity log and settings — so the folder
-                // that lands second keeps what the first one already stored.
-                try {
-                  await mergeAdoptedBoard(fs, target, text)
-                } catch {
-                  // The adopted board is already on disk; a failed merge only
-                  // means the racing writer's copy stands, not that this one lost.
-                }
+                await fs.writeText(target, text, undefined, undefined, writePolicyFor(workspace))
               }
             }
-          } catch {
-            // Nothing to adopt; the first save creates the shared board.
           }
+        } catch {
+          // Nothing to adopt; the first save creates the store.
         }
       }
       return target
@@ -679,7 +650,6 @@ export function apply(ctx) {
       return null
     }
   }
-
   const targetOf = async (workspace) => {
     const key = workspaceKey(workspace)
     if (fileTargets.has(key)) return fileTargets.get(key)
@@ -692,6 +662,8 @@ export function apply(ctx) {
   // ---- Shared lists ----
   // The lane set lives once under the DSH home so a folder that never opened
   // this board still shows In PR and Cancelled; no card ever crosses folders.
+  // Labels are described here too, because they are a shared vocabulary as
+  // well; only the cards and their activity are per workspace.
   const lanesTarget = async () => {
     const fs = getFs()
     if (!fs) return null
@@ -702,6 +674,8 @@ export function apply(ctx) {
     }
   }
   const laneKey = (column) => String((column && column.title) || '').trim().toLowerCase()
+  const validLane = (column) => column && typeof column.title === 'string' && column.title.trim()
+  const validLabel = (label) => label && typeof label.name === 'string' && label.name.trim()
   const readSharedLanes = async () => {
     const fs = getFs()
     const target = await lanesTarget()
@@ -710,35 +684,58 @@ export function apply(ctx) {
       const text = await fs.readText(target)
       if (typeof text !== 'string' || !text.trim()) return null
       const parsed = parseJson(text, null)
-      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.columns)) return null
-      return parsed.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim())
+      if (!parsed || typeof parsed !== 'object') return null
+      const columns = Array.isArray(parsed.columns) ? parsed.columns.filter(validLane) : []
+      const labels = Array.isArray(parsed.labels) ? parsed.labels.filter(validLabel) : []
+      if (!columns.length && !labels.length) return null
+      return { columns, labels }
     } catch (err) {
       return null
     }
   }
   const mergeSharedLanes = (board, shared) => {
-    if (!Array.isArray(shared) || !shared.length) return
+    if (!shared) return
+    const columns = Array.isArray(shared.columns) ? shared.columns : []
     const have = new Set(board.columns.map(laneKey))
-    for (const column of shared) {
-      if (have.has(laneKey(column))) continue
+    for (const column of columns) {
+      if (!validLane(column) || have.has(laneKey(column))) continue
       board.columns.push({ id: column.id && !board.columns.some((c) => c.id === column.id) ? column.id : nextId('c'), title: column.title })
       have.add(laneKey(column))
     }
+    const labels = Array.isArray(shared.labels) ? shared.labels : []
+    const names = new Set(board.labels.map((label) => String((label && label.name) || '').toLowerCase()))
+    for (const label of labels) {
+      const name = String(label.name).toLowerCase()
+      if (!validLabel(label) || names.has(name)) continue
+      board.labels.push({ name: label.name, color: normColor(label.color) })
+      names.add(name)
+    }
+  }
+  let sharedLanesWrites = Promise.resolve()
+  const enqueueSharedLanes = (work) => {
+    const run = sharedLanesWrites.then(work)
+    sharedLanesWrites = run.then(() => {}, () => {})
+    return run
   }
   const syncSharedLanes = async (session, board) => {
     const fs = getFs()
     const target = await lanesTarget()
     if (!fs || !target || !Array.isArray(board.columns)) return
     try {
-      const stored = (await readSharedLanes()) || []
-      const byTitle = new Map(stored.map((c) => [laneKey(c), { id: c.id, title: c.title }]))
+      const stored = (await readSharedLanes()) || { columns: [], labels: [] }
+      const byTitle = new Map(stored.columns.map((c) => [laneKey(c), { id: c.id, title: c.title }]))
       for (const column of board.columns) {
         if (!byTitle.has(laneKey(column))) byTitle.set(laneKey(column), { id: column.id, title: column.title })
       }
-      const columns = [...byTitle.values()]
+      const byName = new Map(stored.labels.map((l) => [String(l.name).toLowerCase(), { name: l.name, color: normColor(l.color) }]))
+      for (const label of board.labels) {
+        const name = String((label && label.name) || '').toLowerCase()
+        if (!name || byName.has(name)) continue
+        byName.set(name, { name: label.name, color: normColor(label.color) })
+      }
       await fs.writeText(
         target,
-        JSON.stringify({ columns, updatedAt: new Date().toISOString() }, null, 2),
+        JSON.stringify({ columns: [...byTitle.values()], labels: [...byName.values()], updatedAt: new Date().toISOString() }, null, 2),
         undefined,
         undefined,
         // lanes.json sits in the shared root, so its write policy must be
@@ -749,7 +746,6 @@ export function apply(ctx) {
       // A shared-list write is best-effort: the board save must not fail with it.
     }
   }
-
   // ---- Board reads and writes ----
 
   // Copy to .dsh-kanban.json.<suffix>, keeping the original until the replacement is written.
@@ -930,6 +926,508 @@ export function apply(ctx) {
     return { ran: true, migrated, skipped }
   }
 
+  // ---- Legacy shared-board migration ----
+  // Older plugins kept one board for every folder. That file is partitioned
+  // once, by evidence only: a card that names its repository goes to that
+  // workspace's store, anything else is quarantined with a report. Nothing is
+  // ever copied into every workspace, and nothing is ever deleted.
+  let legacyMigration = null
+  const readJsonSync = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'))
+    } catch {
+      return null
+    }
+  }
+  const writeJsonSync = (file, value) => {
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify(value, null, 2) + '\n')
+  }
+  // The migration runs on the host fs so it can yield between records: a large
+  // legacy board is read, partitioned and written without owning the loop.
+  const readJsonAsync = async (file) => {
+    try {
+      const text = await getFs().readText(file)
+      if (!text || !String(text).trim()) return null
+      return JSON.parse(text)
+    } catch {
+      return null
+    }
+  }
+  const writeJsonAsync = async (file, value, workspace) => {
+    await getFs().writeText(
+      file,
+      JSON.stringify(value, null, 2) + '\n',
+      undefined,
+      undefined,
+      writePolicyFor(workspace),
+    )
+  }
+  // A trailing comma or period travels with a path written inside prose, so a
+  // marker is cut at whitespace and then stripped of closing punctuation.
+  const MARKER_TRAILING = /[,;:.)\]}"'>]+$/
+  const REPO_MARKER = /\bRepo[ \t]+(\S+)/g
+  const normalizedRoot = (value) => {
+    const text = String(value == null ? '' : value).trim()
+    if (!text || !isAbsolute(text)) return null
+    let out = resolve(text)
+    while (out.length > 1 && /[\\/]$/.test(out)) out = out.slice(0, -1)
+    return out
+  }
+  // A path is "inside" a root when the relative path neither climbs out nor
+  // reaches another drive; comparing path.relative keeps this separator-aware.
+  const withinRoot = (candidate, root) => {
+    if (candidate === root) return true
+    const rel = relative(root, candidate)
+    return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel)
+  }
+  const repoMarkers = (card) => {
+    const text = [card && card.title, card && card.note, card && card.description]
+      .filter((value) => typeof value === 'string')
+      .join('\n')
+    const found = []
+    for (const match of text.matchAll(REPO_MARKER)) {
+      const value = match[1].replace(MARKER_TRAILING, '')
+      if (isAbsolute(value) && !found.includes(value)) found.push(value)
+    }
+    return found
+  }
+  const firstRoot = (record) => {
+    for (const key of ['workspaceRoot', 'root', 'path', 'repositoryRoot']) {
+      const value = record && typeof record[key] === 'string' ? record[key].trim() : ''
+      if (value) return value
+    }
+    return ''
+  }
+  // Every root the board can learn about: the live registry, plus the records
+  // this plugin wrote under workspaces/ in the shared root.
+  const knownWorkspaceRoots = async () => {
+    const roots = new Map()
+    const add = (root, id) => {
+      const normalized = normalizedRoot(root)
+      if (!normalized || roots.has(normalized)) return
+      const identity = typeof id === 'string' && id.trim() ? id.trim() : null
+      roots.set(normalized, { root: normalized, id: identity })
+    }
+    const registry = getWorkspaceRegistry()
+    let listed = []
+    try {
+      if (registry && typeof registry.list === 'function') listed = (await registry.list()) || []
+    } catch {
+      listed = []
+    }
+    for (const record of Array.isArray(listed) ? listed : []) add(firstRoot(record), record && record.id)
+    try {
+      const base = join(globalBoardDir(), 'workspaces')
+      for (const entry of readdirSync(base, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const record = readJsonSync(join(base, entry.name, 'workspace.json'))
+        if (!record || typeof record !== 'object') continue
+        add(firstRoot(record), record.id || entry.name)
+      }
+    } catch {
+      // No recorded workspaces yet; the registry above is the whole evidence.
+    }
+    return roots
+  }
+  // One destination and one reason per card, or a null destination meaning the
+  // evidence is not decisive and the card must be quarantined instead.
+  const routeLegacyCard = (card, roots) => {
+    const workspaceId = card && typeof card.workspaceId === 'string' ? card.workspaceId.trim() : ''
+    const knownIds = new Set([...roots.values()].map((entry) => entry.id).filter(Boolean))
+    if (workspaceId && knownIds.has(workspaceId)) {
+      return { destination: workspaceKey({ id: workspaceId }), reason: 'workspace-id' }
+    }
+    const markers = repoMarkers(card)
+    if (workspaceId && markers.length === 0) {
+      // A stale id names no workspace here, and no repository backs it up.
+      return { destination: null, reason: 'unknown-workspace-id:' + workspaceId }
+    }
+    if (markers.length === 0) return { destination: null, reason: 'no-repository' }
+    const resolved = []
+    for (const marker of markers) {
+      const candidate = normalizedRoot(marker)
+      if (candidate && !resolved.includes(candidate)) resolved.push(candidate)
+    }
+    if (resolved.length === 0) return { destination: null, reason: 'repository-path-unreadable:' + markers.join(',') }
+    if (resolved.length > 1) return { destination: null, reason: 'multiple-repositories:' + resolved.join(',') }
+    const candidate = resolved[0]
+    const matches = [...roots.values()].filter((entry) => withinRoot(candidate, entry.root))
+    if (matches.length === 0) return { destination: null, reason: 'repository-not-known:' + candidate }
+    // The longest matching root wins, so a workspace nested inside another
+    // keeps its own cards; only a tie between two identities is ambiguous.
+    matches.sort((a, b) => b.root.length - a.root.length)
+    const deepest = matches.filter((entry) => entry.root.length === matches[0].root.length)
+    const identities = [...new Set(deepest.map((entry) => entry.id).filter(Boolean))]
+    if (identities.length > 1) return { destination: null, reason: 'repository-ambiguous:' + candidate }
+    if (!identities.length) {
+      // A root recorded without an id still identifies the folder it names, so
+      // it routes there instead of quarantining a card the evidence placed.
+      return deepest[0].root
+        ? { destination: workspaceKey({ path: deepest[0].root }), reason: 'repository-path:' + candidate }
+        : { destination: null, reason: 'workspace-identity-unknown:' + candidate }
+    }
+    return { destination: workspaceKey({ id: identities[0] }), reason: 'repository:' + candidate }
+  }
+  const mergeLanesFrom = async (source) => {
+    if (!source) return
+    const columns = Array.isArray(source.columns) ? source.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim()) : []
+    const labels = Array.isArray(source.labels) ? source.labels.filter((l) => l && typeof l.name === 'string' && l.name.trim()) : []
+    if (!columns.length && !labels.length) return
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target) return
+    // Read and write through the host fs and the same policy as syncSharedLanes:
+    // lanes.json sits in the shared root, so an unconditional writeJsonSync here
+    // could clobber a list another workspace had just added.
+    const stored = (await readSharedLanes()) || { columns: [], labels: [] }
+    const byTitle = new Map()
+    for (const column of Array.isArray(stored.columns) ? stored.columns : []) {
+      if (column && typeof column.title === 'string') byTitle.set(laneKey(column), { id: column.id, title: column.title })
+    }
+    for (const column of columns) {
+      const key = laneKey(column)
+      if (byTitle.has(key)) continue
+      const taken = new Set([...byTitle.values()].map((c) => c.id))
+      byTitle.set(key, { id: column.id && !taken.has(column.id) ? column.id : nextId('c'), title: column.title })
+    }
+    const byName = new Map()
+    for (const label of Array.isArray(stored.labels) ? stored.labels : []) {
+      if (label && typeof label.name === 'string') byName.set(label.name.toLowerCase(), { name: label.name, color: normColor(label.color) })
+    }
+    for (const label of labels) {
+      const name = label.name.toLowerCase()
+      if (byName.has(name)) continue
+      byName.set(name, { name: label.name, color: normColor(label.color) })
+    }
+    await fs.writeText(
+      target,
+      JSON.stringify({ columns: [...byTitle.values()], labels: [...byName.values()], updatedAt: new Date().toISOString() }, null, 2),
+      undefined,
+      undefined,
+      writePolicyFor({ id: 'shared-lists', path: globalBoardDir() }),
+    )
+  }
+  // One pass over a large legacy board must not stall the event loop: the
+  // partition yields to the loop every so many cards.
+  const yieldToLoop = () => new Promise((done) => setImmediate(done))
+  const mergeCardsInto = async (file, cards, legacy, key) => {
+    const fs = getFs()
+    const stored = await readJsonAsync(file)
+    const base = stored && typeof stored === 'object' ? stored : null
+    const board = {
+      schemaVersion: SCHEMA_VERSION,
+      completedColumnId: base ? base.completedColumnId : legacy.completedColumnId,
+      columns: Array.isArray(base && base.columns) ? base.columns : [],
+      labels: Array.isArray(base && base.labels) ? base.labels : [],
+      cards: Array.isArray(base && base.cards) ? base.cards : [],
+      activities: Array.isArray(base && base.activities) ? base.activities : [],
+      settings: base && base.settings ? base.settings : { retentionHours: normRetention(legacy.settings && legacy.settings.retentionHours) },
+    }
+    const columnIds = new Set(board.columns.map((column) => column.id))
+    for (const column of legacy.columns) {
+      if (columnIds.has(column.id) || board.columns.some((c) => laneKey(c) === laneKey(column))) continue
+      board.columns.push({ id: column.id, title: column.title })
+      columnIds.add(column.id)
+    }
+    const labelNames = new Set(board.labels.map((label) => String((label && label.name) || '').toLowerCase()))
+    for (const label of legacy.labels) {
+      const name = String(label.name).toLowerCase()
+      if (labelNames.has(name)) continue
+      board.labels.push({ name: label.name, color: normColor(label.color) })
+      labelNames.add(name)
+    }
+    const completed = [base && base.completedColumnId, legacy.completedColumnId].find(
+      (id) => id && columnIds.has(id),
+    )
+    if (completed) board.completedColumnId = completed
+    const cardIds = new Set(board.cards.map((card) => card.id))
+    let added = 0
+    for (const [index, card] of cards.entries()) {
+      if (index && index % 50 === 0) await yieldToLoop()
+      if (cardIds.has(card.id)) continue
+      board.cards.push(card)
+      cardIds.add(card.id)
+      added += 1
+    }
+    // An activity describes one card, so it belongs to the store that received
+    // that card. Unioning the whole legacy log into every destination would put
+    // another workspace's history in this store.
+    const received = new Set(cards.map((card) => card && card.id))
+    const activityIds = new Set(board.activities.map((activity) => activity.id))
+    for (const activity of legacy.activities) {
+      if (!received.has(activity && activity.cardId)) continue
+      if (activityIds.has(activity.id)) continue
+      board.activities.push(activity)
+      activityIds.add(activity.id)
+    }
+    // Write through the host fs and the same policy every other board save
+    // uses: a plain writeFileSync here could interleave with a save running
+    // for the same store and drop the cards that save just added.
+    await fs.writeText(
+      file,
+      JSON.stringify(board, null, 2),
+      undefined,
+      undefined,
+      writePolicyFor({ id: key, path: dirname(file) }),
+    )
+    return added
+  }
+  const appendQuarantineReport = async (entries) => {
+    if (!entries.length) return
+    const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_REPORT)
+    mkdirSync(dirname(file), { recursive: true })
+    let existing = ''
+    try {
+      existing = readFileSync(file, 'utf8')
+    } catch {
+      existing = '# Legacy card quarantine\n\nCards recovered from a shared board whose repository could not be established with evidence.\nEach card is kept exactly as it was; resolve it by hand and move it into the right workspace store.\n\n'
+    }
+    const reported = new Set()
+    for (const match of existing.matchAll(/^- (\S+) — /gm)) reported.add(match[1])
+    const lines = []
+    for (const entry of entries) {
+      // Dedupe by card id, not by the whole line: a resumed pass may reach the
+      // same card with a different reason, and the report must not grow a second
+      // line for a card it already lists.
+      if (reported.has(entry.id)) continue
+      reported.add(entry.id)
+      lines.push('- ' + entry.id + ' — ' + entry.reason)
+    }
+    if (!lines.length) return
+    await getFs().writeText(
+      file,
+      existing.replace(/\n*$/, '\n') + lines.join('\n') + '\n',
+      undefined,
+      undefined,
+      writePolicyFor({ id: 'quarantine', path: dirname(file) }),
+    )
+  }
+  // The archive is written and verified before the journal says the pass is
+  // complete; only then is the source removed. A crash anywhere leaves either
+  // the source or a complete journal, never neither.
+  const sameText = async (file, text) => {
+    try {
+      return (await getFs().readText(file)) === text
+    } catch {
+      return false
+    }
+  }
+  const archiveLegacySource = async (source, archive, text) => {
+    if (existsSync(archive)) {
+      return (await sameText(archive, text))
+        ? { ok: true, reason: 'legacy-board-already-archived' }
+        : { ok: false, reason: 'archive-conflict' }
+    }
+    try {
+      renameSync(source, archive)
+      return { ok: true, reason: 'migrated' }
+    } catch {
+      // A rename across a boundary fails; the bytes are copied and verified,
+      // and the caller drops the original only after the journal is complete.
+      try {
+        writeFileSync(archive, text)
+      } catch {
+        return { ok: false, reason: 'archive-failed' }
+      }
+      return (await sameText(archive, text))
+        ? { ok: true, reason: 'migrated' }
+        : { ok: false, reason: 'archive-mismatch' }
+    }
+  }
+  const removeLegacySource = async (source, archive, text) => {
+    // The archive is the record now; a leftover source is retried next run.
+    if (!(await sameText(archive, text))) return false
+    try {
+      unlinkSync(source)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const migrateLegacyBoard = async () => {
+    const source = join(globalBoardDir(), BOARD_FILE)
+    let text = ''
+    try {
+      text = await getFs().readText(source)
+    } catch (err) {
+      if (isNotFound(err)) return { ran: false, reason: 'no-legacy-board' }
+      void err
+      return { ran: false, reason: 'legacy-board-unreadable' }
+    }
+    if (!text.trim()) return { ran: false, reason: 'legacy-board-empty' }
+    const parsed = parseBoardText(text)
+    if (!parsed.ok) return { ran: false, reason: 'legacy-board-' + parsed.kind }
+    const legacy = parsed.data
+    const journalFile = join(boardsRoot(), LEGACY_JOURNAL)
+    let journal = await readJsonAsync(journalFile)
+    if (journal && journal.completedAt) {
+      // The pass is already complete: finish the one step a crash can leave
+      // behind (removing an archived source) instead of partitioning again.
+      const archive = journal.archive || source + '.migrated-' + journal.stamp
+      if (existsSync(source)) await removeLegacySource(source, archive, text)
+      return { ran: true, moved: 0, quarantined: 0, archive, reason: 'already-complete' }
+    }
+    const stamp = journal && journal.source === source && journal.stamp ? journal.stamp : timestamp()
+    // Decisions are journalled only after their destination accepted the cards
+    // (see the merge loop below): a provisional entry written here would tell a
+    // resumed pass that a card is routed while it is still missing from its store.
+    const roots = await knownWorkspaceRoots()
+    if (!roots.size) {
+      // Partitioning without any evidence would quarantine every card, so the
+      // pass is postponed until a workspace is known.
+      return { ran: false, reason: 'no-workspace-roots' }
+    }
+    const recorded = journal && journal.source === source && journal.routed ? journal.routed : {}
+    // A card is only settled in the quarantine when that store already holds it:
+    // a crash between the decision and the write must route the card again.
+    const heldQuarantine = new Set(
+      ((await readJsonAsync(join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)))?.cards ?? []).map(
+        (card) => card && card.id,
+      ),
+    )
+    const routed = { ...recorded }
+    const byDestination = new Map()
+    const quarantine = []
+    for (const [index, card] of legacy.cards.entries()) {
+      if (index && index % 50 === 0) await yieldToLoop()
+      // A resumed pass trusts the decision it journalled last time and skips a
+      // card that already reached its destination, so a crash between the
+      // merge and the rename cannot re-route or re-merge anything.
+      const prior = recorded[card.id]
+      // A decision is trusted only once its merge is recorded: a crash between
+      // the decision and the merge must route the card from evidence again.
+      const priorSettled = prior && (prior.merged === true || (prior.destination === null && heldQuarantine.has(card.id)))
+      // The journal stores the key of the store that took the card, so that key
+      // is used exactly as written: re-deriving it could send a resumed card to
+      // a different directory, and the store is recreated from the plan anyway.
+      const priorDestination = priorSettled && typeof prior.destination === 'string' && prior.destination
+        ? prior.destination
+        : priorSettled && prior.destination === null ? null : undefined
+      const decision = priorDestination !== undefined
+        ? { destination: priorDestination, reason: prior.reason }
+        : routeLegacyCard(card, roots)
+      routed[card.id] = { destination: decision.destination, reason: decision.reason }
+      if (!decision.destination) {
+        quarantine.push({ id: card.id, reason: decision.reason })
+        continue
+      }
+      // The card is always grouped: a resumed pass must still hand the store the
+      // activity log of the cards it already holds, and the merge dedupes cards.
+      if (!byDestination.has(decision.destination)) byDestination.set(decision.destination, [])
+      byDestination.get(decision.destination).push(card)
+    }
+    let moved = 0
+    // Journal the whole plan before the first merge: a crash then still knows
+    // every card's destination, and `merged` says which of them landed. The
+    // source is only removed after every merge and the archive, so a resume
+    // always has both the plan and the records it points at.
+    const planned = { ...recorded }
+    for (const [key, cards] of byDestination) {
+      for (const card of cards) planned[card.id] = { destination: key, reason: routed[card.id].reason, merged: false }
+    }
+    await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
+    for (const [key, cards] of byDestination) {
+      moved += await mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy, key)
+      // A board this migration changed must not answer from a copy loaded before
+      // the merge; the next read builds it from the store on disk.
+      boards.delete(key)
+      boardLoads.delete(key)
+      for (const card of cards) planned[card.id] = { ...planned[card.id], merged: true }
+      await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
+    }
+    if (quarantine.length) {
+      const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)
+      const kept = await readJsonAsync(file)
+      // A resumed pass (or a second legacy board) must not replace the lists and
+      // labels the quarantine store already holds: it only adds what is missing.
+      const keptColumns = Array.isArray(kept && kept.columns) ? kept.columns : []
+      const keptLabels = Array.isArray(kept && kept.labels) ? kept.labels : []
+      const columns = keptColumns.length ? keptColumns : legacy.columns
+      const labels = keptLabels.length ? keptLabels : legacy.labels
+      const board = {
+        schemaVersion: SCHEMA_VERSION,
+        completedColumnId: kept && kept.completedColumnId ? kept.completedColumnId : legacy.completedColumnId,
+        columns,
+        labels,
+        cards: Array.isArray(kept && kept.cards) ? kept.cards : [],
+        activities: Array.isArray(kept && kept.activities) ? kept.activities : [],
+        settings: { retentionHours: normRetention(legacy.settings && legacy.settings.retentionHours) },
+      }
+      const ids = new Set(board.cards.map((card) => card.id))
+      const held = new Set()
+      for (const card of legacy.cards) {
+        if (!quarantine.some((entry) => entry.id === card.id)) continue
+        held.add(card.id)
+        if (ids.has(card.id)) continue
+        board.cards.push(card)
+        ids.add(card.id)
+      }
+      // The quarantine store holds these cards, so it also holds their history;
+      // otherwise the evidence of what happened to them is lost with the source.
+      const activityIds = new Set(board.activities.map((activity) => activity.id))
+      for (const activity of legacy.activities) {
+        if (!held.has(activity && activity.cardId) || activityIds.has(activity.id)) continue
+        board.activities.push(activity)
+        activityIds.add(activity.id)
+      }
+      await getFs().writeText(
+        file,
+        JSON.stringify(board, null, 2),
+        undefined,
+        undefined,
+        writePolicyFor({ id: 'quarantine', path: join(boardsRoot(), QUARANTINE_DIR) }),
+      )
+      await appendQuarantineReport(quarantine)
+    }
+    await enqueueSharedLanes(async () => mergeLanesFrom(legacy))
+    const archive = source + '.migrated-' + stamp
+    const archived = await archiveLegacySource(source, archive, text)
+    if (!archived.ok) {
+      // The cards are safe in their stores, but the source is the only record of
+      // the pass and must not be removed on a guess. The journal is left
+      // unfinished so the next run retries the archive step and nothing else.
+      return { ran: false, reason: archived.reason, moved, quarantined: quarantine.length }
+    }
+    await writeJsonAsync(
+      journalFile,
+      { version: 1, source, stamp, archive, completedAt: new Date().toISOString(), routed: planned },
+      { id: 'legacy-journal', path: boardsRoot() },
+    )
+    await removeLegacySource(source, archive, text)
+    return { ran: true, moved, quarantined: quarantine.length, archive, reason: archived.reason }
+  }
+  let legacyRun = null
+  let legacyOutcome = null
+  const ensureLegacyMigration = async () => {
+    const settled = legacyOutcome
+    const terminal = settled && (settled.ran === true
+      || settled.reason === 'no-legacy-board' || settled.reason === 'legacy-board-empty')
+    if (terminal) return settled
+    if (settled) {
+      // A deferred or failed pass may run again, but only when the evidence it
+      // was missing could now exist: the root list is cheap to read, the board
+      // is not.
+      const roots = await knownWorkspaceRoots()
+      if (!roots.size) return settled
+    }
+    if (!legacyRun) {
+      legacyRun = migrateLegacyBoard()
+        .catch((err) => {
+          // The outcome is enough: a caller sees the reason, and a failure is not
+          // a startup banner for every session in the company.
+          legacyOutcome = { ran: false, reason: 'failed', error: String((err && err.message) || err) }
+          return { ran: false, reason: 'failed' }
+        })
+        .then((outcome) => {
+          legacyOutcome = outcome || { ran: false, reason: 'failed' }
+          legacyRun = null
+          return legacyOutcome
+        })
+    }
+    return legacyRun
+  }
+
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
   const boardOf = async (workspace, session) => {
     const key = workspaceKey(workspace)
@@ -950,6 +1448,10 @@ export function apply(ctx) {
         settings: { retentionHours: 48 },
         readOnlyReason: null,
       }
+      // One partition pass for a store written by an older plugin, before this
+      // workspace reads anything, so no board can load half-migrated data. An
+      // install that never had the shared board skips the check entirely.
+      const shared = existsSync(join(globalBoardDir(), BOARD_FILE)) ? await ensureLegacyMigration() : null
       const fs = getFs()
       const target = await targetOf(workspace)
       let migrated = false
@@ -1020,6 +1522,15 @@ export function apply(ctx) {
         board.migration = { migrated: 0, skipped: 0 }
         board.migrationPersisted = true
       }
+      // A shared board partitioned on this load is reported to the caller, so a
+      // migration does not look like an empty board.
+      if (shared && shared.ran) {
+        board.sharedBoard = {
+          migrated: shared.moved ?? 0,
+          quarantined: shared.quarantined ?? 0,
+          archive: shared.archive ?? null,
+        }
+      }
       if (!loadedBoard && !board.readOnlyReason && fs && target) {
         const legacy = await importLegacyBoard(workspace, board, session)
         if (legacy.ran) {
@@ -1031,7 +1542,9 @@ export function apply(ctx) {
           migrated = true
         }
       }
-      if (globalScope()) mergeSharedLanes(board, await readSharedLanes())
+      // Columns and labels are the shared vocabulary: every workspace shows the
+      // same list set, loaded from the one lanes.json on every read.
+      mergeSharedLanes(board, await readSharedLanes())
       seedBeatClock(board)
       boards.set(key, board)
       if (migrated && fs && target) {
@@ -1076,7 +1589,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
-      if (globalScope()) await syncSharedLanes(session, board)
+      await enqueueSharedLanes(() => syncSharedLanes(session, board))
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
@@ -1862,10 +2375,23 @@ export function apply(ctx) {
     }
   }
 
+  const enqueueBoard = (key, work) => {
+    const previous = workspaceQueues.get(key) || Promise.resolve()
+    const run = previous.catch(() => {}).then(work)
+    const settled = run.then(() => undefined, () => undefined)
+    workspaceQueues.set(key, settled)
+    settled.finally(() => {
+      if (workspaceQueues.get(key) === settled) workspaceQueues.delete(key)
+    })
+    return run
+  }
+
   const dispatch = (workspace, method, args, source, session) => {
     const key = workspaceKey(workspace)
-    const previous = workspaceQueues.get(key) || Promise.resolve()
-    const run = previous.catch(() => {}).then(async () => {
+    // The upgrade pass writes other workspaces' stores, so no board operation
+    // starts while it is running, and it never runs inside a board queue (that
+    // would wait for itself).
+    return ensureLegacyMigration().then(() => enqueueBoard(key, async () => {
       const board = await boardOf(workspace, session)
       const snapshot = READ_METHODS.has(method) ? null : JSON.parse(JSON.stringify(board))
       try {
@@ -1874,13 +2400,7 @@ export function apply(ctx) {
         if (snapshot) boards.set(key, snapshot)
         throw err
       }
-    })
-    const settled = run.then(() => undefined, () => undefined)
-    workspaceQueues.set(key, settled)
-    settled.finally(() => {
-      if (workspaceQueues.get(key) === settled) workspaceQueues.delete(key)
-    })
-    return run
+    }))
   }
 
   const requireImages = () => {
@@ -2135,6 +2655,9 @@ export function apply(ctx) {
     if (!fs || !registry || typeof registry.list !== 'function') return
     try {
       const workspaces = registry.list()
+      // The one-time partition runs before the check so the first scan sees
+      // the stores it created instead of the shared file it replaced.
+      await ensureLegacyMigration()
       let found = 0
       let corrupt = 0
       let pendingUpgrade = 0
@@ -2145,7 +2668,7 @@ export function apply(ctx) {
         const key = workspaceKey(workspace)
         try {
           const target = await fs.resolve(BOARD_FILE, { cwd: storageRoot(workspace) })
-          // Global scope maps every workspace to one file: read it once.
+          // Two records that name the same workspace share one store: read it once.
           if (seenTargets.has(String(target))) continue
           seenTargets.add(String(target))
           const text = await fs.readText(target)

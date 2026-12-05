@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { after, test } from 'node:test'
 import { apply as applyBoard } from '../board/index.js'
 import { apply as applyDirector } from '../index.js'
@@ -56,11 +56,15 @@ const SEVEN = ['Todo', 'In Progress', 'Blocked', 'Review', 'in PR', 'Done', 'Can
 // ---- the board plugin, against a real directory ----------------------------
 
 function boardHarness(workspace = temp('director-board-ws-'), options = {}) {
-  // The board is shared by every folder by default, so a harness points the
-  // shared root at its own temp folder: tests stay isolated and still exercise
-  // the real (global) code path rather than a per-folder one.
-  if (options.home) process.env.DSH_KANBAN_HOME = options.home
-  else if (!options.shared) process.env.DSH_KANBAN_HOME = workspace
+  // Cards live in a per-workspace store under the DSH home (boards/<workspace
+  // key>), so every harness gets its own home unless a test shares one on
+  // purpose. Lists stay in one lanes.json under that home.
+  const home = options.home || temp('director-board-home-')
+  process.env.DSH_KANBAN_HOME = home
+  const workspaceId = options.id || `ws-${basename(workspace)}`
+  const record = { id: workspaceId, path: workspace, title: workspaceId }
+  const store = join(home, 'boards', workspaceId)
+  const file = join(store, BOARD_FILE)
   const tools = new Map()
   const fsApi = {
     async resolve(path, options = {}) {
@@ -70,16 +74,27 @@ function boardHarness(workspace = temp('director-board-ws-'), options = {}) {
       return readFileSync(target, 'utf8')
     },
     async writeText(target, text) {
-      mkdirSync(workspace, { recursive: true })
+      mkdirSync(dirname(target), { recursive: true })
       writeFileSync(target, text)
+    },
+  }
+  const registry = {
+    async list() {
+      return [record]
+    },
+    get(id) {
+      return id === workspaceId ? record : undefined
+    },
+    async resolveByPath(cwd) {
+      if (!cwd) return undefined
+      if (cwd === workspace) return record
+      return { id: `ws-${basename(cwd)}`, path: cwd, title: cwd }
     },
   }
   const ctx = {
     get(name) {
       if (name === 'fs') return fsApi
-      if (name === 'workspaceRegistry') {
-        return { resolveByPath: async cwd => (cwd ? { id: `ws:${cwd}`, path: cwd, title: cwd } : undefined) }
-      }
+      if (name === 'workspaceRegistry') return registry
       return undefined
     },
     inject() {},
@@ -100,7 +115,7 @@ function boardHarness(workspace = temp('director-board-ws-'), options = {}) {
     assert.ok(tool, `tool ${name} must be registered`)
     return tool.execute(args, exec)
   }
-  return { run, workspace }
+  return { run, workspace, workspaceId, home, store, file }
 }
 
 const listOf = (board, title) => board.columns.find(column => column.title === title)
@@ -212,17 +227,18 @@ test('a comment is stored on the card and reported in the summary', async () => 
 })
 
 test('a corrupt board file is quarantined and a clean board returned', async () => {
-  const { run, workspace } = boardHarness()
-  writeFileSync(join(workspace, BOARD_FILE), '{ this is not json')
+  const { run, store, file } = boardHarness()
+  mkdirSync(store, { recursive: true })
+  writeFileSync(file, '{ this is not json')
   const read = await run('kanban_get')
   assert.equal(read.ok, true)
   assert.deepEqual(read.board.columns.map(column => column.title), ['Todo', 'In Progress', 'Review', 'Done'])
-  const quarantined = readdirSync(workspace).filter(name => name.startsWith(`${BOARD_FILE}.corrupt-`))
+  const quarantined = readdirSync(store).filter(name => name.startsWith(`${BOARD_FILE}.corrupt-`))
   assert.equal(quarantined.length, 1, `expected one quarantine copy, got ${quarantined.join(', ')}`)
 })
 
 test('a version 6 board migrates with empty timing fields', async () => {
-  const { run, workspace } = boardHarness()
+  const { run, file } = boardHarness()
   const legacy = {
     schemaVersion: 6,
     completedColumnId: 'c2',
@@ -244,14 +260,15 @@ test('a version 6 board migrates with empty timing fields', async () => {
     }],
     activities: [],
   }
-  writeFileSync(join(workspace, BOARD_FILE), JSON.stringify(legacy))
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(legacy))
   const read = await run('kanban_get')
   const card = cardOf(read.board, 'k1')
   assert.equal(card.title, 'Legacy card')
   for (const field of ['startedAt', 'lastHeartbeatAt', 'finishedAt', 'agentId', 'workerId']) {
     assert.equal(card[field], null, `${field} must start empty on a migrated card`)
   }
-  const saved = readSavedBoard(join(workspace, BOARD_FILE))
+  const saved = readSavedBoard(file)
   assert.equal(saved.schemaVersion, 8)
 })
 
@@ -590,7 +607,7 @@ test('overrun is true only for a running card past its budget', async () => {
 })
 
 test('a legacy board file imports only open cards and cannot duplicate them', async () => {
-  const { run, workspace } = boardHarness()
+  const { run, file, workspace } = boardHarness()
   const legacy = {
     columns: [
       { id: 'c1', title: 'Todo' },
@@ -625,13 +642,13 @@ test('a legacy board file imports only open cards and cannot duplicate them', as
   assert.equal(second.skipped, 0)
   assert.equal(second.board.cards.length, 2, 'the legacy file must not duplicate cards')
 
-  const saved = readSavedBoard(join(workspace, BOARD_FILE))
+  const saved = readSavedBoard(file)
   assert.equal(saved.schemaVersion, 8)
   assert.equal(saved.cards.length, 2)
 })
 
 test('an import that finds nothing still marks the board as imported', async () => {
-  const { run, workspace } = boardHarness()
+  const { run, file, workspace } = boardHarness()
   writeFileSync(join(workspace, 'kanban.json'), JSON.stringify({
     columns: [
       { id: 'c1', title: 'Todo' },
@@ -644,12 +661,12 @@ test('an import that finds nothing still marks the board as imported', async () 
   const first = await run('kanban_get')
   assert.equal(first.migrated, 0, 'nothing open to import')
   assert.equal(first.skipped, 1, 'the terminal card is counted, not imported')
-  assert.ok(existsSync(join(workspace, BOARD_FILE)), 'the board file is written as the marker')
+  assert.ok(existsSync(file), 'the board file is written as the marker')
 
   const second = await run('kanban_get')
   assert.equal(second.migrated, 0)
   assert.equal(second.skipped, 0, 'a scan that already ran reports nothing left')
-  const saved = readSavedBoard(join(workspace, BOARD_FILE))
+  const saved = readSavedBoard(file)
   assert.equal(saved.activities.filter((activity) => activity.type === 'board_migrated').length, 1, 'the scan is recorded once, not on every read')
 })
 
@@ -679,82 +696,94 @@ test('the same owner reclaiming keeps its lease instead of rotating the token', 
   assert.equal(other.ok, false, 'another owner is still refused')
 })
 
-test('one board is shared by every folder, and DSH_KANBAN_SCOPE=workspace opts out', async () => {
+// Behaviour change (issue #83): the shared root used to hold ONE card file and
+// DSH_KANBAN_SCOPE=workspace was the only way out of it. Lists are still shared;
+// cards are now always stored by the workspace that created them.
+test('lists are shared by every folder while cards stay in the workspace that made them', async () => {
   const home = temp('director-board-lanes-')
   try {
-    const first = boardHarness(undefined, { home, shared: true })
+    const first = boardHarness(temp('director-board-a-'), { home, id: 'ws-a' })
     const board = (await first.run('kanban_get')).board
-    const created = await first.run('kanban_add_card', { title: 'Seen everywhere', columnId: listOf(board, 'In Progress').id })
+    const created = await first.run('kanban_add_card', { title: 'Seen only here', columnId: listOf(board, 'In Progress').id })
+    assert.equal(created.ok, true)
+    const addedList = await first.run('kanban_add_column', { title: 'Blocked' })
+    assert.equal(addedList.ok, true)
     assert.ok(existsSync(join(home, 'lanes.json')), 'the shared list file lives under the configured home')
-    assert.ok(existsSync(join(home, '.dsh-kanban.json')), 'the shared board lives under the configured home')
-    const second = boardHarness(undefined, { home, shared: true })
-    const other = (await second.run('kanban_get')).board
-    assert.ok(other.cards.some(card => card.id === created.cardId), 'the same card is on the one board')
+    assert.ok(!existsSync(join(home, BOARD_FILE)), 'no single shared card file is written any more')
 
-    process.env.DSH_KANBAN_SCOPE = 'workspace'
-    try {
-      const workspace = temp('director-board-private-')
-      const privateBoard = boardHarness(workspace)
-      const own = (await privateBoard.run('kanban_get')).board
-      const local = await privateBoard.run('kanban_add_card', { title: 'Local only', columnId: listOf(own, 'In Progress').id })
-      assert.ok(!own.cards.some(card => card.id === created.cardId), 'a folder-scoped board starts on its own cards')
-      assert.ok(existsSync(join(workspace, '.dsh-kanban.json')), 'the opt-out writes into the folder')
-      assert.ok(local.cardId, 'the folder-scoped board accepts a card')
-    } finally {
-      delete process.env.DSH_KANBAN_SCOPE
-    }
+    const second = boardHarness(temp('director-board-b-'), { home, id: 'ws-b' })
+    const other = (await second.run('kanban_get')).board
+    assert.ok(other.columns.some(column => column.title === 'Blocked'), 'a list created in one workspace is on every board')
+    assert.ok(!other.cards.some(card => card.id === created.cardId), 'a card is not visible in another workspace')
+    const read = await second.run('kanban_get_card', { id: created.cardId })
+    assert.equal(read.ok, false, 'the card API refuses another workspace card')
   } finally {
     process.env.DSH_KANBAN_HOME = sharedHome
   }
 })
 
-test('the first shared use adopts the folder board it already had', async () => {
+// Behaviour change (issue #83): a folder that already kept ./dsh-kanban.json
+// beside it is adopted into THAT workspace's store under the shared home; the
+// adoption can no longer union two folders into one file.
+test('a folder board is adopted into its own store on first use', async () => {
   const home = temp('director-board-adopt-home-')
   const workspace = temp('director-board-adopt-ws-')
-  process.env.DSH_KANBAN_HOME = workspace
-  process.env.DSH_KANBAN_SCOPE = 'workspace'
-  try {
-    const local = boardHarness(workspace)
-    const own = (await local.run('kanban_get')).board
-    const created = await local.run('kanban_add_card', { title: 'Carried over', columnId: listOf(own, 'In Progress').id })
-    assert.ok(existsSync(join(workspace, BOARD_FILE)), 'the folder board is written first')
-    delete process.env.DSH_KANBAN_SCOPE
-    process.env.DSH_KANBAN_HOME = home
-    const shared = boardHarness(workspace, { home, shared: true })
-    const view = (await shared.run('kanban_get')).board
-    assert.ok(view.cards.some(card => card.id === created.cardId), 'the folder board is adopted on first shared use')
-    assert.ok(existsSync(join(home, BOARD_FILE)), 'the adopted board now lives in the shared root')
-  } finally {
-    delete process.env.DSH_KANBAN_SCOPE
-    process.env.DSH_KANBAN_HOME = sharedHome
-  }
+  mkdirSync(workspace, { recursive: true })
+  writeFileSync(join(workspace, BOARD_FILE), JSON.stringify({
+    schemaVersion: 8,
+    completedColumnId: 'c2',
+    columns: [{ id: 'c1', title: 'Todo' }, { id: 'c2', title: 'Done' }],
+    labels: [],
+    cards: [{
+      id: 'k-adopted',
+      columnId: 'c1',
+      title: 'Carried over',
+      note: '',
+      label: null,
+      priority: null,
+      dueDate: null,
+      completedAt: null,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      createdBy: 'human',
+      comments: [],
+      images: [],
+    }],
+    activities: [],
+    settings: { retentionHours: 48 },
+  }))
+  const shared = boardHarness(workspace, { home, id: 'ws-adopt' })
+  const view = (await shared.run('kanban_get')).board
+  assert.ok(view.cards.some(card => card.id === 'k-adopted'), 'the folder board is adopted on first use')
+  assert.ok(existsSync(join(home, 'boards', 'ws-adopt', BOARD_FILE)), 'the adopted board lives in that workspace store')
+  assert.ok(!existsSync(join(home, BOARD_FILE)), 'nothing is written to a shared card file')
 })
 
 test('finished cards older than the retention window are swept', async () => {
   const workspace = temp('director-board-retention-')
-  const first = boardHarness(workspace)
+  const home = temp('director-board-retention-home-')
+  const first = boardHarness(workspace, { home })
+  const { file, store } = first
   const board = (await first.run('kanban_get')).board
   const created = await first.run('kanban_add_card', { title: 'Old work', columnId: listOf(board, 'In Progress').id })
   await first.run('kanban_move_card', { id: created.cardId, columnId: listOf(board, 'Done').id })
-  const file = join(workspace, BOARD_FILE)
   const raw = readSavedBoard(file)
   const stamp = iso(Date.now() - 50 * 60 * 60 * 1000)
   raw.cards[0].completedAt = stamp
   raw.cards[0].createdAt = stamp
   writeFileSync(file, JSON.stringify(raw))
-  const second = boardHarness(workspace)
+  const second = boardHarness(workspace, { home })
   const after = (await second.run('kanban_get')).board
   assert.equal(after.retentionHours, 48, 'the default window is two days')
   assert.ok(after.cards.some(card => card.id === created.cardId), 'a read shows the card until the sweep removes it')
   // A read must not delete the card: only the explicit sweep writes the removal,
   // so an unrelated save can never drop someone else's card.
-  const onDisk = readJsonFile(join(workspace, BOARD_FILE))
+  const onDisk = readJsonFile(file)
   assert.ok(onDisk.cards.some(card => card.id === created.cardId), 'a read keeps the card on disk')
   const swept = await second.run('kanban_sweep_cards')
   assert.match(swept.message, /Removed 1 finished card/, 'the sweep reports the one card it removed')
-  const pruned = readJsonFile(join(workspace, BOARD_FILE))
+  const pruned = readJsonFile(file)
   assert.ok(!pruned.cards.some(card => card.id === created.cardId), 'the sweep removes it from disk')
-  const archived = readJsonFile(join(workspace, 'board-archive.json'))
+  const archived = readJsonFile(join(store, 'board-archive.json'))
   assert.ok(archived.some(entry => entry.card && entry.card.id === created.cardId), 'the removed card is archived before it goes')
 })
 
