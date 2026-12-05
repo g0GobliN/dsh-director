@@ -22,7 +22,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/core.test.js test/plugin.test.js test/board.test.js test/board-timing.test.js test/client.test.js test/kanban.test.js test/kanban-isolation.test.js test/improve.test.js test/flow.test.js test/plan.test.js test/skill.test.js test/release.test.js test/goals.test.js test/evidence.test.js test/retention.test.js test/package-metadata.test.js test/transitions.test.js test/e2e.test.js test/workspace.test.js test/hub.test.js test/pools.test.js",
+    "test": "node --test test/core.test.js test/plugin.test.js test/board.test.js test/board-timing.test.js test/client.test.js test/kanban.test.js test/kanban-isolation.test.js test/improve.test.js test/flow.test.js test/plan.test.js test/skill.test.js test/release.test.js test/goals.test.js test/evidence.test.js test/retention.test.js test/package-metadata.test.js test/transitions.test.js test/e2e.test.js test/workspace.test.js test/hub.test.js test/pools.test.js test/children.test.js",
     "check": "node --check index.js && node --check client.js && node --check board/index.js && node --check board/lib/client.js && node --check lib/hub.js && node --check lib/workspace.js && node --check lib/core.js && node --check lib/json.js && node --check lib/prompt.js && node --check lib/flow.js && node --check lib/transitions.js && node --check lib/kanban.js && node --check lib/plan.js && node --check lib/release.js && node --check lib/goals.js && node --check lib/evidence.js && node --check lib/retention.js"
   },
   "dsh": {
