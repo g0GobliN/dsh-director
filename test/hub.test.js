@@ -405,6 +405,22 @@ test('a completed journal from the previous format is re-run and rewritten', () 
   assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
 })
 
+test('an operator can accept the records a pass could not place', () => {
+  const root = homeRoot('accept-problems')
+  writeJson(join(root, 'sessions', 'sess_unknown.json'), { id: 'sess_unknown', startedAt: '2026-01-01T00:00:00.000Z' })
+
+  const hub = new WorkspaceHub({ root })
+  const first = hub.migrate({ snapshot: false })
+  assert.ok(first.journal.problems.some(entry => entry.file === 'sess_unknown.json'), 'the record is reported')
+  assert.equal(first.journal.completedAt, null, 'an unattributed record blocks completion')
+
+  const accepted = hub.migrate({ snapshot: false, accept: true })
+  assert.equal(accepted.journal.problems.length, 0)
+  assert.ok(accepted.accepted >= 1, 'the decision is recorded')
+  assert.ok(accepted.journal.completedAt, 'the pass can now finish')
+  assert.match(readFileSync(join(root, 'workspaces', 'quarantine', 'REPORT.md'), 'utf8'), /sessions\/sess_unknown\.json — .* \(accepted\)/)
+})
+
 test('a path in prose is not workspace evidence when no workspace contains it', () => {
   const root = homeRoot('prose-path')
   writeJson(join(root, 'tasks', 'task_prose.json'), {
