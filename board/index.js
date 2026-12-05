@@ -1310,20 +1310,34 @@ export function apply(ctx) {
       byDestination.get(decision.destination).push(card)
     }
     let moved = 0
-    const confirmed = { ...recorded }
+    // Journal the whole plan before the first merge: a crash then still knows
+    // every card's destination, and `merged` says which of them landed. The
+    // source is only removed after every merge and the archive, so a resume
+    // always has both the plan and the records it points at.
+    const planned = { ...recorded }
+    for (const [key, cards] of byDestination) {
+      for (const card of cards) planned[card.id] = { destination: key, reason: routed[card.id].reason, merged: false }
+    }
+    await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
     for (const [key, cards] of byDestination) {
       moved += await mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy, key)
-      for (const card of cards) confirmed[card.id] = { destination: key, reason: routed[card.id].reason }
-      await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: confirmed }, { id: 'legacy-journal', path: boardsRoot() })
+      for (const card of cards) planned[card.id] = { ...planned[card.id], merged: true }
+      await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
     }
     if (quarantine.length) {
       const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)
       const kept = await readJsonAsync(file)
+      // A resumed pass (or a second legacy board) must not replace the lists and
+      // labels the quarantine store already holds: it only adds what is missing.
+      const keptColumns = Array.isArray(kept && kept.columns) ? kept.columns : []
+      const keptLabels = Array.isArray(kept && kept.labels) ? kept.labels : []
+      const columns = keptColumns.length ? keptColumns : legacy.columns
+      const labels = keptLabels.length ? keptLabels : legacy.labels
       const board = {
         schemaVersion: SCHEMA_VERSION,
-        completedColumnId: legacy.completedColumnId,
-        columns: legacy.columns,
-        labels: legacy.labels,
+        completedColumnId: kept && kept.completedColumnId ? kept.completedColumnId : legacy.completedColumnId,
+        columns,
+        labels,
         cards: Array.isArray(kept && kept.cards) ? kept.cards : [],
         activities: Array.isArray(kept && kept.activities) ? kept.activities : [],
         settings: { retentionHours: normRetention(legacy.settings && legacy.settings.retentionHours) },
