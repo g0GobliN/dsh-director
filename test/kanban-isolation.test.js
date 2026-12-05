@@ -243,7 +243,10 @@ test('the shared board partitions by repository evidence and quarantines the res
       legacyCard('k-none', 'no repository named here'),
       legacyCard('k-unknown', 'Repo ' + dirsBy.unknown),
     ],
-    activities: [],
+    activities: [
+      { id: 'a-one', ts: '2026-11-01T00:00:00.000Z', cardId: 'k-one', type: 'card/created', source: 'human' },
+      { id: 'a-two', ts: '2026-11-01T00:00:01.000Z', cardId: 'k-two', type: 'card/created', source: 'human' },
+    ],
     settings: { retentionHours: 24 },
   }
   writeFileSync(join(home, BOARD_FILE), JSON.stringify(legacy))
@@ -273,6 +276,16 @@ test('the shared board partitions by repository evidence and quarantines the res
 
   const quarantine = readJson(join(home, 'boards', 'quarantine', 'legacy-cards.json'))
   assert.deepEqual(quarantine.cards.map((card) => card.id).sort(), ['k-none', 'k-two', 'k-unknown'])
+  assert.deepEqual(
+    readJson(b.file).activities.map((activity) => activity.cardId),
+    ['k-one'],
+    'a store keeps only the history of the cards it received',
+  )
+  assert.deepEqual(
+    quarantine.activities.map((activity) => activity.cardId),
+    ['k-two'],
+    'a quarantined card keeps its history',
+  )
   const report = readFileSync(join(home, 'boards', 'quarantine', 'REPORT.md'), 'utf8')
   assert.match(report, /- k-two — multiple-repositories:/, 'the ambiguous card is reported with its reason')
   assert.match(report, /- k-none — no-repository/, 'the card with no evidence is reported')

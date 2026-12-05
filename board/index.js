@@ -1088,7 +1088,11 @@ export function apply(ctx) {
       writePolicyFor({ id: 'shared-lists', path: globalBoardDir() }),
     )
   }
-  const mergeCardsInto = (file, cards, legacy) => {
+  // One pass over a large legacy board must not stall the event loop: the
+  // partition yields to the loop every so many cards.
+  const yieldToLoop = () => new Promise((done) => setImmediate(done))
+  const mergeCardsInto = async (file, cards, legacy, key) => {
+    const fs = getFs()
     const stored = readJsonSync(file)
     const base = stored && typeof stored === 'object' ? stored : null
     const board = {
@@ -1119,19 +1123,34 @@ export function apply(ctx) {
     if (completed) board.completedColumnId = completed
     const cardIds = new Set(board.cards.map((card) => card.id))
     let added = 0
-    for (const card of cards) {
+    for (const [index, card] of cards.entries()) {
+      if (index && index % 50 === 0) await yieldToLoop()
       if (cardIds.has(card.id)) continue
       board.cards.push(card)
       cardIds.add(card.id)
       added += 1
     }
+    // An activity describes one card, so it belongs to the store that received
+    // that card. Unioning the whole legacy log into every destination would put
+    // another workspace's history in this store.
+    const received = new Set(cards.map((card) => card && card.id))
     const activityIds = new Set(board.activities.map((activity) => activity.id))
     for (const activity of legacy.activities) {
+      if (!received.has(activity && activity.cardId)) continue
       if (activityIds.has(activity.id)) continue
       board.activities.push(activity)
       activityIds.add(activity.id)
     }
-    writeJsonSync(file, board)
+    // Write through the host fs and the same policy every other board save
+    // uses: a plain writeFileSync here could interleave with a save running
+    // for the same store and drop the cards that save just added.
+    await fs.writeText(
+      file,
+      JSON.stringify(board, null, 2),
+      undefined,
+      undefined,
+      writePolicyFor({ id: key, path: dirname(file) }),
+    )
     return added
   }
   const appendQuarantineReport = (entries) => {
@@ -1157,6 +1176,48 @@ export function apply(ctx) {
     }
     if (!lines.length) return
     writeFileSync(file, existing.replace(/\n*$/, '\n') + lines.join('\n') + '\n')
+  }
+  // The source is the only record of what the pass did, so it is archived
+  // before it is removed, and it is removed only when the archive holds the
+  // same text: a name that matches is not evidence that the bytes survived.
+  const archiveLegacySource = (source, archive, text) => {
+    const same = (file) => {
+      try {
+        return readFileSync(file, 'utf8') === text
+      } catch {
+        return false
+      }
+    }
+    if (existsSync(archive)) {
+      // Another process archived this same pass; drop the source only when the
+      // archive holds exactly these bytes.
+      if (!same(archive)) return { ok: false, reason: 'archive-conflict' }
+      try {
+        unlinkSync(source)
+      } catch {
+        // Already gone is the desired end state.
+      }
+      return { ok: true, reason: 'legacy-board-already-archived' }
+    }
+    try {
+      renameSync(source, archive)
+      return { ok: true, reason: 'migrated' }
+    } catch {
+      // A rename across a boundary fails; writing the bytes back and then
+      // removing the original leaves the same evidence with a different inode.
+      try {
+        writeFileSync(archive, text)
+      } catch {
+        return { ok: false, reason: 'archive-failed' }
+      }
+      if (!same(archive)) return { ok: false, reason: 'archive-mismatch' }
+      try {
+        unlinkSync(source)
+      } catch {
+        // The archive is authoritative now; a leftover source is retried.
+      }
+      return { ok: true, reason: 'migrated' }
+    }
   }
   const migrateLegacyBoard = async () => {
     const source = join(globalBoardDir(), BOARD_FILE)
@@ -1188,7 +1249,8 @@ export function apply(ctx) {
     const routed = { ...recorded }
     const byDestination = new Map()
     const quarantine = []
-    for (const card of legacy.cards) {
+    for (const [index, card] of legacy.cards.entries()) {
+      if (index && index % 50 === 0) await yieldToLoop()
       // A resumed pass trusts the decision it journalled last time and skips a
       // card that already reached its destination, so a crash between the
       // merge and the rename cannot re-route or re-merge anything.
@@ -1209,18 +1271,15 @@ export function apply(ctx) {
         quarantine.push({ id: card.id, reason: decision.reason })
         continue
       }
-      const target = join(storeRootForKey(decision.destination), BOARD_FILE)
-      const stored = readJsonSync(target)
-      if (stored && Array.isArray(stored.cards) && stored.cards.some((entry) => entry && entry.id === card.id)) {
-        continue
-      }
+      // The card is always grouped: a resumed pass must still hand the store the
+      // activity log of the cards it already holds, and the merge dedupes cards.
       if (!byDestination.has(decision.destination)) byDestination.set(decision.destination, [])
       byDestination.get(decision.destination).push(card)
     }
     let moved = 0
     const confirmed = { ...recorded }
     for (const [key, cards] of byDestination) {
-      moved += mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy)
+      moved += await mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy, key)
       for (const card of cards) confirmed[card.id] = { destination: key, reason: routed[card.id].reason }
       writeJsonSync(journalFile, { version: 1, source, stamp, routed: confirmed })
     }
@@ -1237,53 +1296,46 @@ export function apply(ctx) {
         settings: { retentionHours: normRetention(legacy.settings && legacy.settings.retentionHours) },
       }
       const ids = new Set(board.cards.map((card) => card.id))
+      const held = new Set()
       for (const card of legacy.cards) {
-        if (ids.has(card.id) || !quarantine.some((entry) => entry.id === card.id)) continue
+        if (!quarantine.some((entry) => entry.id === card.id)) continue
+        held.add(card.id)
+        if (ids.has(card.id)) continue
         board.cards.push(card)
         ids.add(card.id)
       }
-      writeJsonSync(file, board)
+      // The quarantine store holds these cards, so it also holds their history;
+      // otherwise the evidence of what happened to them is lost with the source.
+      const activityIds = new Set(board.activities.map((activity) => activity.id))
+      for (const activity of legacy.activities) {
+        if (!held.has(activity && activity.cardId) || activityIds.has(activity.id)) continue
+        board.activities.push(activity)
+        activityIds.add(activity.id)
+      }
+      await getFs().writeText(
+        file,
+        JSON.stringify(board, null, 2),
+        undefined,
+        undefined,
+        writePolicyFor({ id: 'quarantine', path: join(boardsRoot(), QUARANTINE_DIR) }),
+      )
       appendQuarantineReport(quarantine)
     }
     await enqueueSharedLanes(async () => mergeLanesFrom(legacy))
-    writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
     const archive = source + '.migrated-' + stamp
-    if (existsSync(archive)) {
-      // Another process already archived this pass; only the source is left.
-      try {
-        unlinkSync(source)
-      } catch {
-        // Nothing to remove is the desired end state.
-      }
-      return { ran: true, reason: 'legacy-board-already-archived', cards: legacy.cards.length }
+    const archived = archiveLegacySource(source, archive, text)
+    if (!archived.ok) {
+      // The cards are safe in their stores, but the source is the only record of
+      // the pass and must not be removed on a guess. The journal is left
+      // unfinished so the next run retries the archive step and nothing else.
+      return { ran: false, reason: archived.reason, moved, quarantined: quarantine.length }
     }
-    try {
-      renameSync(source, archive)
-    } catch {
-      // A rename across a boundary fails; writing the bytes back and removing
-      // the original leaves the same evidence with a different inode. The bytes
-      // are the evidence: a run that left them in the archive but could not
-      // remove the original is recoverable, a run that lost them is not.
-      try {
-        if (!existsSync(archive)) writeFileSync(archive, text)
-        unlinkSync(source)
-      } catch (err) {
-        void err
-        if (!existsSync(archive)) {
-          return { ran: false, reason: 'archive-failed', moved, quarantined: quarantine.length }
-        }
-        try {
-          unlinkSync(source)
-        } catch {
-          // Nothing left to remove is the desired end state.
-        }
-      }
-    }
+    writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
     console.log(
       'dsh-kanban: Legacy board partitioned: ' + moved + ' card(s) into ' + byDestination.size +
         ' workspace(s), ' + quarantine.length + ' quarantined.',
     )
-    return { ran: true, moved, quarantined: quarantine.length, archive, reason: 'migrated' }
+    return { ran: true, moved, quarantined: quarantine.length, archive, reason: archived.reason }
   }
   let legacyRun = null
   let legacyOutcome = null
