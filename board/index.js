@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { matchCardSearch } from './search.js'
@@ -573,8 +573,14 @@ export function apply(ctx) {
       const base = safe && !RESERVED_KEYS.has(safe) ? safe : 'ws'
       return base + '-' + digestOf(id).slice(0, 8)
     }
-    const path = String((workspace && workspace.path) || '').replace(/[\\/]+$/, '')
-    return 'path-' + digestOf(path).slice(0, 16)
+    const raw = String((workspace && workspace.path) || '').replace(/[\\/]+$/, '')
+    let canonical = raw
+    try {
+      canonical = realpathSync(resolve(raw))
+    } catch {
+      canonical = resolve(raw)
+    }
+    return 'path-' + digestOf(canonical).slice(0, 16)
   }
   const storeRootForKey = (key) => join(boardsRoot(), key)
   const storageRoot = (workspace) => storeRootForKey(workspaceKey(workspace))
@@ -956,7 +962,7 @@ export function apply(ctx) {
     const found = []
     for (const match of text.matchAll(REPO_MARKER)) {
       const value = match[1].replace(MARKER_TRAILING, '')
-      if (value.startsWith('/') && !found.includes(value)) found.push(value)
+      if (isAbsolute(value) && !found.includes(value)) found.push(value)
     }
     return found
   }
@@ -1077,12 +1083,10 @@ export function apply(ctx) {
       board.labels.push({ name: label.name, color: normColor(label.color) })
       labelNames.add(name)
     }
-    if (!board.completedColumnId || !columnIds.has(board.completedColumnId)) {
-      const completed = legacy.completedColumnId && columnIds.has(legacy.completedColumnId)
-        ? legacy.completedColumnId
-        : (board.completedColumnId && columnIds.has(board.completedColumnId) ? board.completedColumnId : null)
-      board.completedColumnId = completed
-    }
+    const completed = [base && base.completedColumnId, legacy.completedColumnId].find(
+      (id) => id && columnIds.has(id),
+    )
+    if (completed) board.completedColumnId = completed
     const cardIds = new Set(board.cards.map((card) => card.id))
     let added = 0
     for (const card of cards) {
@@ -1125,7 +1129,7 @@ export function apply(ctx) {
       text = readFileSync(source, 'utf8')
     } catch (err) {
       if (isNotFound(err)) return { ran: false, reason: 'no-legacy-board' }
-      console.log('dsh-kanban: Legacy board was not read (' + ((err && err.code) || 'error') + '); the pass will retry.')
+      void err
       return { ran: false, reason: 'legacy-board-unreadable' }
     }
     if (!text.trim()) return { ran: false, reason: 'legacy-board-empty' }
@@ -1156,8 +1160,13 @@ export function apply(ctx) {
       // card that already reached its destination, so a crash between the
       // merge and the rename cannot re-route or re-merge anything.
       const prior = recorded[card.id]
-      const decision = prior && typeof prior.destination !== 'undefined'
-        ? { destination: prior.destination, reason: prior.reason }
+      // The journal stores the already-computed store key. Normalizing it again
+      // is idempotent for such a key and repairs a raw id written by hand.
+      const priorDestination = prior && typeof prior.destination === 'string' && prior.destination
+        ? workspaceKey({ id: prior.destination })
+        : prior && prior.destination === null ? null : undefined
+      const decision = priorDestination !== undefined
+        ? { destination: priorDestination, reason: prior.reason }
         : routeLegacyCard(card, roots)
       routed[card.id] = { destination: decision.destination, reason: decision.reason }
       if (!decision.destination) {
@@ -1202,6 +1211,15 @@ export function apply(ctx) {
     mergeLanesFrom(legacy)
     writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
     const archive = source + '.migrated-' + stamp
+    if (existsSync(archive)) {
+      // Another process already archived this pass; only the source is left.
+      try {
+        unlinkSync(source)
+      } catch {
+        // Nothing to remove is the desired end state.
+      }
+      return { ran: true, reason: 'legacy-board-already-archived', cards: legacy.cards.length }
+    }
     try {
       renameSync(source, archive)
     } catch {
