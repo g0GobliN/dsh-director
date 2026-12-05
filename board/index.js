@@ -1321,6 +1321,10 @@ export function apply(ctx) {
     await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
     for (const [key, cards] of byDestination) {
       moved += await mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy, key)
+      // A board this migration changed must not answer from a copy loaded before
+      // the merge; the next read builds it from the store on disk.
+      boards.delete(key)
+      boardLoads.delete(key)
       for (const card of cards) planned[card.id] = { ...planned[card.id], merged: true }
       await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: planned }, { id: 'legacy-journal', path: boardsRoot() })
     }
@@ -1379,7 +1383,7 @@ export function apply(ctx) {
     }
     await writeJsonAsync(
       journalFile,
-      { version: 1, source, stamp, archive, completedAt: new Date().toISOString(), routed },
+      { version: 1, source, stamp, archive, completedAt: new Date().toISOString(), routed: planned },
       { id: 'legacy-journal', path: boardsRoot() },
     )
     await removeLegacySource(source, archive, text)
@@ -2363,10 +2367,23 @@ export function apply(ctx) {
     }
   }
 
+  const enqueueBoard = (key, work) => {
+    const previous = workspaceQueues.get(key) || Promise.resolve()
+    const run = previous.catch(() => {}).then(work)
+    const settled = run.then(() => undefined, () => undefined)
+    workspaceQueues.set(key, settled)
+    settled.finally(() => {
+      if (workspaceQueues.get(key) === settled) workspaceQueues.delete(key)
+    })
+    return run
+  }
+
   const dispatch = (workspace, method, args, source, session) => {
     const key = workspaceKey(workspace)
-    const previous = workspaceQueues.get(key) || Promise.resolve()
-    const run = previous.catch(() => {}).then(async () => {
+    // The upgrade pass writes other workspaces' stores, so no board operation
+    // starts while it is running, and it never runs inside a board queue (that
+    // would wait for itself).
+    return ensureLegacyMigration().then(() => enqueueBoard(key, async () => {
       const board = await boardOf(workspace, session)
       const snapshot = READ_METHODS.has(method) ? null : JSON.parse(JSON.stringify(board))
       try {
@@ -2375,13 +2392,7 @@ export function apply(ctx) {
         if (snapshot) boards.set(key, snapshot)
         throw err
       }
-    })
-    const settled = run.then(() => undefined, () => undefined)
-    workspaceQueues.set(key, settled)
-    settled.finally(() => {
-      if (workspaceQueues.get(key) === settled) workspaceQueues.delete(key)
-    })
-    return run
+    }))
   }
 
   const requireImages = () => {
