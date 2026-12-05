@@ -132,7 +132,8 @@ test('the legacy store is partitioned by evidence, ambiguous records are quarant
 
   // A second run neither moves nor duplicates anything.
   const again = hub.migrate({ snapshot: false })
-  assert.equal(again.alreadyComplete, true)
+  assert.ok(again.journal.completedAt, 'the pass finishes once the loss is accepted')
+  assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
   assert.ok(existsSync(join(root, 'workspaces', leftId, 'tasks', 'task_left.json')))
 })
 
@@ -394,11 +395,14 @@ test('a completed journal from the previous format is re-run and rewritten', () 
   assert.equal(result.alreadyComplete, false, 'a version-1 stamp is never trusted')
   const written = readJson(join(root, 'migration.json'))
   assert.equal(written.version, 2, 'the downgrade reaches the file even when nothing needs moving')
-  assert.notEqual(written.completedAt, '2026-01-01T00:01:00.000Z')
-  assert.ok(written.completedAt, 'an empty pass finishes under the new format')
+  assert.equal(written.completedAt, null, 'a pass that lost a record is not stamped complete')
+  assert.ok(written.lost.length >= 1, 'the loss survives on disk')
 
+  // An operator who accepts the loss clears the entry; the next pass finishes.
+  writeJson(journalPath, { ...written, lost: [] })
   const again = hub.migrate({ snapshot: false })
-  assert.equal(again.alreadyComplete, true)
+  assert.ok(again.journal.completedAt, 'the pass finishes once the loss is accepted')
+  assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
 })
 
 test('a path in prose is not workspace evidence when no workspace contains it', () => {
