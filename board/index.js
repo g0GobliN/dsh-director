@@ -943,6 +943,26 @@ export function apply(ctx) {
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, JSON.stringify(value, null, 2) + '\n')
   }
+  // The migration runs on the host fs so it can yield between records: a large
+  // legacy board is read, partitioned and written without owning the loop.
+  const readJsonAsync = async (file) => {
+    try {
+      const text = await getFs().readText(file)
+      if (!text || !String(text).trim()) return null
+      return JSON.parse(text)
+    } catch {
+      return null
+    }
+  }
+  const writeJsonAsync = async (file, value, workspace) => {
+    await getFs().writeText(
+      file,
+      JSON.stringify(value, null, 2) + '\n',
+      undefined,
+      undefined,
+      writePolicyFor(workspace),
+    )
+  }
   // A trailing comma or period travels with a path written inside prose, so a
   // marker is cut at whitespace and then stripped of closing punctuation.
   const MARKER_TRAILING = /[,;:.)\]}"'>]+$/
@@ -1093,7 +1113,7 @@ export function apply(ctx) {
   const yieldToLoop = () => new Promise((done) => setImmediate(done))
   const mergeCardsInto = async (file, cards, legacy, key) => {
     const fs = getFs()
-    const stored = readJsonSync(file)
+    const stored = await readJsonAsync(file)
     const base = stored && typeof stored === 'object' ? stored : null
     const board = {
       schemaVersion: SCHEMA_VERSION,
@@ -1153,7 +1173,7 @@ export function apply(ctx) {
     )
     return added
   }
-  const appendQuarantineReport = (entries) => {
+  const appendQuarantineReport = async (entries) => {
     if (!entries.length) return
     const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_REPORT)
     mkdirSync(dirname(file), { recursive: true })
@@ -1175,55 +1195,61 @@ export function apply(ctx) {
       lines.push('- ' + entry.id + ' — ' + entry.reason)
     }
     if (!lines.length) return
-    writeFileSync(file, existing.replace(/\n*$/, '\n') + lines.join('\n') + '\n')
+    await getFs().writeText(
+      file,
+      existing.replace(/\n*$/, '\n') + lines.join('\n') + '\n',
+      undefined,
+      undefined,
+      writePolicyFor({ id: 'quarantine', path: dirname(file) }),
+    )
   }
-  // The source is the only record of what the pass did, so it is archived
-  // before it is removed, and it is removed only when the archive holds the
-  // same text: a name that matches is not evidence that the bytes survived.
-  const archiveLegacySource = (source, archive, text) => {
-    const same = (file) => {
-      try {
-        return readFileSync(file, 'utf8') === text
-      } catch {
-        return false
-      }
+  // The archive is written and verified before the journal says the pass is
+  // complete; only then is the source removed. A crash anywhere leaves either
+  // the source or a complete journal, never neither.
+  const sameText = async (file, text) => {
+    try {
+      return (await getFs().readText(file)) === text
+    } catch {
+      return false
     }
+  }
+  const archiveLegacySource = async (source, archive, text) => {
     if (existsSync(archive)) {
-      // Another process archived this same pass; drop the source only when the
-      // archive holds exactly these bytes.
-      if (!same(archive)) return { ok: false, reason: 'archive-conflict' }
-      try {
-        unlinkSync(source)
-      } catch {
-        // Already gone is the desired end state.
-      }
-      return { ok: true, reason: 'legacy-board-already-archived' }
+      return (await sameText(archive, text))
+        ? { ok: true, reason: 'legacy-board-already-archived' }
+        : { ok: false, reason: 'archive-conflict' }
     }
     try {
       renameSync(source, archive)
       return { ok: true, reason: 'migrated' }
     } catch {
-      // A rename across a boundary fails; writing the bytes back and then
-      // removing the original leaves the same evidence with a different inode.
+      // A rename across a boundary fails; the bytes are copied and verified,
+      // and the caller drops the original only after the journal is complete.
       try {
         writeFileSync(archive, text)
       } catch {
         return { ok: false, reason: 'archive-failed' }
       }
-      if (!same(archive)) return { ok: false, reason: 'archive-mismatch' }
-      try {
-        unlinkSync(source)
-      } catch {
-        // The archive is authoritative now; a leftover source is retried.
-      }
-      return { ok: true, reason: 'migrated' }
+      return (await sameText(archive, text))
+        ? { ok: true, reason: 'migrated' }
+        : { ok: false, reason: 'archive-mismatch' }
+    }
+  }
+  const removeLegacySource = async (source, archive, text) => {
+    // The archive is the record now; a leftover source is retried next run.
+    if (!(await sameText(archive, text))) return false
+    try {
+      unlinkSync(source)
+      return true
+    } catch {
+      return false
     }
   }
   const migrateLegacyBoard = async () => {
     const source = join(globalBoardDir(), BOARD_FILE)
     let text = ''
     try {
-      text = readFileSync(source, 'utf8')
+      text = await getFs().readText(source)
     } catch (err) {
       if (isNotFound(err)) return { ran: false, reason: 'no-legacy-board' }
       void err
@@ -1234,7 +1260,7 @@ export function apply(ctx) {
     if (!parsed.ok) return { ran: false, reason: 'legacy-board-' + parsed.kind }
     const legacy = parsed.data
     const journalFile = join(boardsRoot(), LEGACY_JOURNAL)
-    const journal = readJsonSync(journalFile)
+    const journal = await readJsonAsync(journalFile)
     const stamp = journal && journal.source === source && journal.stamp ? journal.stamp : timestamp()
     // Decisions are journalled only after their destination accepted the cards
     // (see the merge loop below): a provisional entry written here would tell a
@@ -1281,11 +1307,11 @@ export function apply(ctx) {
     for (const [key, cards] of byDestination) {
       moved += await mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy, key)
       for (const card of cards) confirmed[card.id] = { destination: key, reason: routed[card.id].reason }
-      writeJsonSync(journalFile, { version: 1, source, stamp, routed: confirmed })
+      await writeJsonAsync(journalFile, { version: 1, source, stamp, routed: confirmed }, { id: 'legacy-journal', path: boardsRoot() })
     }
     if (quarantine.length) {
       const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)
-      const kept = readJsonSync(file)
+      const kept = await readJsonAsync(file)
       const board = {
         schemaVersion: SCHEMA_VERSION,
         completedColumnId: legacy.completedColumnId,
@@ -1319,22 +1345,23 @@ export function apply(ctx) {
         undefined,
         writePolicyFor({ id: 'quarantine', path: join(boardsRoot(), QUARANTINE_DIR) }),
       )
-      appendQuarantineReport(quarantine)
+      await appendQuarantineReport(quarantine)
     }
     await enqueueSharedLanes(async () => mergeLanesFrom(legacy))
     const archive = source + '.migrated-' + stamp
-    const archived = archiveLegacySource(source, archive, text)
+    const archived = await archiveLegacySource(source, archive, text)
     if (!archived.ok) {
       // The cards are safe in their stores, but the source is the only record of
       // the pass and must not be removed on a guess. The journal is left
       // unfinished so the next run retries the archive step and nothing else.
       return { ran: false, reason: archived.reason, moved, quarantined: quarantine.length }
     }
-    writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
-    console.log(
-      'dsh-kanban: Legacy board partitioned: ' + moved + ' card(s) into ' + byDestination.size +
-        ' workspace(s), ' + quarantine.length + ' quarantined.',
+    await writeJsonAsync(
+      journalFile,
+      { version: 1, source, stamp, completedAt: new Date().toISOString(), routed },
+      { id: 'legacy-journal', path: boardsRoot() },
     )
+    await removeLegacySource(source, archive, text)
     return { ran: true, moved, quarantined: quarantine.length, archive, reason: archived.reason }
   }
   let legacyRun = null
@@ -1397,7 +1424,7 @@ export function apply(ctx) {
       // One partition pass for a store written by an older plugin, before this
       // workspace reads anything, so no board can load half-migrated data. An
       // install that never had the shared board skips the check entirely.
-      if (existsSync(join(globalBoardDir(), BOARD_FILE))) await ensureLegacyMigration()
+      const shared = existsSync(join(globalBoardDir(), BOARD_FILE)) ? await ensureLegacyMigration() : null
       const fs = getFs()
       const target = await targetOf(workspace)
       let migrated = false
@@ -1467,6 +1494,15 @@ export function apply(ctx) {
         // handed out again after every restart.
         board.migration = { migrated: 0, skipped: 0 }
         board.migrationPersisted = true
+      }
+      // A shared board partitioned on this load is reported to the caller, so a
+      // migration does not look like an empty board.
+      if (shared && shared.ran) {
+        board.sharedBoard = {
+          migrated: shared.moved ?? 0,
+          quarantined: shared.quarantined ?? 0,
+          archive: shared.archive ?? null,
+        }
       }
       if (!loadedBoard && !board.readOnlyReason && fs && target) {
         const legacy = await importLegacyBoard(workspace, board, session)
