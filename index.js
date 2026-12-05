@@ -946,21 +946,25 @@ export function apply(ctx, config = {}) {
     if (!agent) return
     const sessionId = sessionIdOf(agent)
     // A disposed child that never emitted `subagent/end` crashed: the host
-    // removed it without a terminal run result. The assignment ledger still
-    // knows the parent, so the report is not silent.
-    try {
-      const record = company.assignmentForChild(agent.id, sessionId)
-      if (record) {
+    // removed it without a terminal run result. Some hosts dispose just before
+    // the final run result arrives, so the settlement waits one turn of the
+    // loop and a racing `subagent/end` wins; settling is once-only, so a late
+    // dispose finds nothing left to report.
+    const disposeTimer = setTimeout(() => {
+      try {
+        const record = company.assignmentForChild(agent.id, sessionId)
+        if (!record) return
         const settled = company.settleAssignment({ assignmentId: record.assignmentId }, {
           status: 'CRASHED',
           blocker: 'the child was disposed before reporting an outcome',
           stopReason: 'disposed',
         })
         deliverAssignment(settled)
+      } catch (error) {
+        hub.logEvent('assignment/dispose-unresolved', { sessionId, error: String(error?.message ?? error) }, 'plugin')
       }
-    } catch (error) {
-      hub.logEvent('assignment/dispose-unresolved', { sessionId, error: String(error?.message ?? error) }, 'plugin')
-    }
+    }, 250)
+    disposeTimer.unref?.()
     forgetBoardAgent(agent)
     ceoBySession.delete(sessionId)
   }, { needsWorkspace: false })
@@ -1023,11 +1027,12 @@ export function apply(ctx, config = {}) {
         // An assignment whose child stopped answering is reported, not left
         // silent. The host is asked first: only it can say a child is gone.
         for (const record of scoped.sweepAssignments(hostChildIsLive)) deliverAssignment(record)
-        // A report parked earlier is retried here: the parent session may have
-        // opened a turn since, and a parked outcome must not wait forever.
-        for (const record of scoped.undeliveredAssignments()) {
-          if (record.deliveredAt) continue
-          deliverAssignment(record)
+        // A parked report is retried here and consumed on success: the parked
+        // copy is the record, so a delivery removes it instead of leaving a
+        // second one behind.
+        for (const report of scoped.parkedReports()) {
+          const outcome = deliverAssignment(report)
+          if (outcome?.ok) scoped.dropParkedReport(report.assignmentId)
         }
       })
     }

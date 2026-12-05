@@ -230,6 +230,8 @@ test('a child disposed before it reports is CRASHED', async () => {
   h.state.handlers.get('agent/disposed')({
     agent: { id: started.childId, session: { id: started.childId }, cwd: h.workspace },
   })
+  // The settlement waits one turn of the loop so a racing end event can win.
+  await new Promise(resolve => setTimeout(resolve, 400))
   const [report] = new WorkspaceHub({ root: h.rootHome }).reportsFor(parent)
   assert.equal(report.status, 'CRASHED')
   assert.equal(report.assignmentId.length > 0, true)
@@ -246,9 +248,10 @@ test('a child that stops heartbeating is reported, and only a gone child is WORK
   record.adopted = false
   store.saveAssignments()
 
-  // A host that does not answer must not be read as "gone".
-  const [quiet] = store.sweepAssignments()
-  assert.equal(quiet.status, 'UNRESPONSIVE')
+  // A host that does not answer must not be read as "gone" — nor as anything
+  // else: the record stays active so a real end result can still arrive.
+  assert.deepEqual(store.sweepAssignments(), [])
+  assert.ok(store.assignmentForChild(started.childId))
 
   // A host that says the child is gone is believed.
   const opened = store.openAssignment({ childId: 'child-lost', parentSessionId: parent, stage: 'implement' })
