@@ -405,6 +405,22 @@ test('a completed journal from the previous format is re-run and rewritten', () 
   assert.equal(hub.migrate({ snapshot: false }).alreadyComplete, true)
 })
 
+test('an accepted record is taken back when its evidence appears', () => {
+  const home = homeRoot('late-evidence')
+  const workspace = folder('late-evidence')
+  writeJson(join(home, 'sessions', 'sess_late.json'), { id: 'sess_late', cwd: null })
+
+  const hub = new WorkspaceHub({ root: home })
+  hub.migrate()
+  hub.migrate({ accept: true })
+
+  // The record later gains the evidence it was missing: the next pass takes it
+  // back instead of leaving an accepted record behind forever.
+  writeJson(join(home, 'sessions', 'sess_late.json'), { id: 'sess_late', note: `Repo ${workspace}` })
+  new WorkspaceHub({ root: home }).migrate()
+  assert.ok(existsSync(join(hub.homeOf(workspaceId(workspace)), 'sessions', 'sess_late.json')), 'the record arrived')
+})
+
 test('an operator can accept the records a pass could not place', () => {
   const root = homeRoot('accept-problems')
   writeJson(join(root, 'sessions', 'sess_unknown.json'), { id: 'sess_unknown', startedAt: '2026-01-01T00:00:00.000Z' })
