@@ -1169,12 +1169,13 @@ export function apply(ctx) {
     const journalFile = join(boardsRoot(), LEGACY_JOURNAL)
     const journal = readJsonSync(journalFile)
     const stamp = journal && journal.source === source && journal.stamp ? journal.stamp : timestamp()
-    writeJsonSync(journalFile, { version: 1, source, stamp, routed: (journal && journal.routed) || {} })
+    // Decisions are journalled only after their destination accepted the cards
+    // (see the merge loop below): a provisional entry written here would tell a
+    // resumed pass that a card is routed while it is still missing from its store.
     const roots = await knownWorkspaceRoots()
     if (!roots.size) {
       // Partitioning without any evidence would quarantine every card, so the
       // pass is postponed until a workspace is known.
-      console.log('dsh-kanban: Legacy board kept: no workspace roots are known yet.')
       return { ran: false, reason: 'no-workspace-roots' }
     }
     const recorded = journal && journal.source === source && journal.routed ? journal.routed : {}
@@ -1186,11 +1187,14 @@ export function apply(ctx) {
       // card that already reached its destination, so a crash between the
       // merge and the rename cannot re-route or re-merge anything.
       const prior = recorded[card.id]
+      // A decision is trusted only once its merge is recorded: a crash between
+      // the decision and the merge must route the card from evidence again.
+      const priorSettled = prior && (prior.merged === true || prior.destination === null)
       // The journal stores the already-computed store key. Normalizing it again
       // is idempotent for such a key and repairs a raw id written by hand.
-      const priorDestination = prior && typeof prior.destination === 'string' && prior.destination
+      const priorDestination = priorSettled && typeof prior.destination === 'string' && prior.destination
         ? workspaceKey({ id: prior.destination })
-        : prior && prior.destination === null ? null : undefined
+        : priorSettled && prior.destination === null ? null : undefined
       const decision = priorDestination !== undefined
         ? { destination: priorDestination, reason: prior.reason }
         : routeLegacyCard(card, roots)
@@ -1208,8 +1212,11 @@ export function apply(ctx) {
       byDestination.get(decision.destination).push(card)
     }
     let moved = 0
+    const confirmed = { ...recorded }
     for (const [key, cards] of byDestination) {
       moved += mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy)
+      for (const card of cards) confirmed[card.id] = { destination: key, reason: routed[card.id].reason }
+      writeJsonSync(journalFile, { version: 1, source, stamp, routed: confirmed })
     }
     if (quarantine.length) {
       const file = join(boardsRoot(), QUARANTINE_DIR, QUARANTINE_FILE)
@@ -1263,26 +1270,33 @@ export function apply(ctx) {
     )
     return { ran: true, moved, quarantined: quarantine.length, archive, reason: 'migrated' }
   }
-  const MIGRATION_RETRY_MS = 30_000
-  let legacyRetryAt = 0
-  const ensureLegacyMigration = () => {
-    // A pass that could not decide yet (no workspace roots known, a read or a
-    // write failure) must be retried once more evidence exists, but retrying it
-    // on every workspace load would re-read the whole legacy board each time.
-    if (legacyMigration && Date.now() < legacyRetryAt) return legacyMigration
-    if (!legacyMigration || legacyRetryAt !== Infinity) {
-      const promise = migrateLegacyBoard().catch((err) => {
-        console.log('dsh-kanban: Legacy board migration failed: ' + ((err && err.message) || err))
-        return { ran: false, reason: 'failed' }
-      })
-      legacyMigration = promise
-      promise.then((outcome) => {
-        const terminal = !outcome || outcome.ran === true
-          || outcome.reason === 'no-legacy-board' || outcome.reason === 'legacy-board-empty'
-        legacyRetryAt = terminal ? Infinity : Date.now() + MIGRATION_RETRY_MS
-      })
+  let legacyRun = null
+  let legacyOutcome = null
+  const ensureLegacyMigration = async () => {
+    const settled = legacyOutcome
+    const terminal = settled && (settled.ran === true
+      || settled.reason === 'no-legacy-board' || settled.reason === 'legacy-board-empty')
+    if (terminal) return settled
+    if (settled) {
+      // A deferred or failed pass may run again, but only when the evidence it
+      // was missing could now exist: the root list is cheap to read, the board
+      // is not.
+      const roots = await knownWorkspaceRoots()
+      if (!roots.size) return settled
     }
-    return legacyMigration
+    if (!legacyRun) {
+      legacyRun = migrateLegacyBoard()
+        .catch((err) => {
+          console.log('dsh-kanban: Legacy board migration failed: ' + ((err && err.message) || err))
+          return { ran: false, reason: 'failed' }
+        })
+        .then((outcome) => {
+          legacyOutcome = outcome || { ran: false, reason: 'failed' }
+          legacyRun = null
+          return legacyOutcome
+        })
+    }
+    return legacyRun
   }
 
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
