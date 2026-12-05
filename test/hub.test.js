@@ -361,6 +361,31 @@ test('a legacy session moves only when it names a workspace, and blocks completi
   assert.equal(readJson(join(root, 'migration.json')).completedAt, null)
 })
 
+test('a completed journal from the previous format is re-run and rewritten', () => {
+  const root = homeRoot('journal-v1')
+  writeJson(join(root, 'migration.json'), {
+    version: 1,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    completedAt: '2026-01-01T00:01:00.000Z',
+    snapshot: null,
+    moved: {},
+    quarantined: [],
+    problems: [],
+  })
+
+  const hub = new WorkspaceHub({ root })
+  const result = hub.migrate({ snapshot: false })
+
+  assert.equal(result.alreadyComplete, false, 'a version-1 stamp is never trusted')
+  const written = readJson(join(root, 'migration.json'))
+  assert.equal(written.version, 2, 'the downgrade reaches the file even when nothing needs moving')
+  assert.notEqual(written.completedAt, '2026-01-01T00:01:00.000Z')
+  assert.ok(written.completedAt, 'an empty pass finishes under the new format')
+
+  const again = hub.migrate({ snapshot: false })
+  assert.equal(again.alreadyComplete, true)
+})
+
 test('a path in prose is not workspace evidence when no workspace contains it', () => {
   const root = homeRoot('prose-path')
   writeJson(join(root, 'tasks', 'task_prose.json'), {
