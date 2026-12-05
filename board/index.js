@@ -1381,7 +1381,9 @@ export function apply(ctx) {
     if (!legacyRun) {
       legacyRun = migrateLegacyBoard()
         .catch((err) => {
-          console.log('dsh-kanban: Legacy board migration failed: ' + ((err && err.message) || err))
+          // The outcome is enough: a caller sees the reason, and a failure is not
+          // a startup banner for every session in the company.
+          legacyOutcome = { ran: false, reason: 'failed', error: String((err && err.message) || err) }
           return { ran: false, reason: 'failed' }
         })
         .then((outcome) => {
