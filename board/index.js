@@ -1040,7 +1040,13 @@ export function apply(ctx) {
     const deepest = matches.filter((entry) => entry.root.length === matches[0].root.length)
     const identities = [...new Set(deepest.map((entry) => entry.id).filter(Boolean))]
     if (identities.length > 1) return { destination: null, reason: 'repository-ambiguous:' + candidate }
-    if (!identities.length) return { destination: null, reason: 'workspace-identity-unknown:' + deepest[0].root }
+    if (!identities.length) {
+      // A root recorded without an id still identifies the folder it names, so
+      // it routes there instead of quarantining a card the evidence placed.
+      return deepest[0].root
+        ? { destination: workspaceKey({ path: deepest[0].root }), reason: 'repository-path:' + candidate }
+        : { destination: null, reason: 'workspace-identity-unknown:' + candidate }
+    }
     return { destination: workspaceKey({ id: identities[0] }), reason: 'repository:' + candidate }
   }
   const mergeLanesFrom = async (source) => {
@@ -1063,7 +1069,7 @@ export function apply(ctx) {
       const key = laneKey(column)
       if (byTitle.has(key)) continue
       const taken = new Set([...byTitle.values()].map((c) => c.id))
-      byTitle.set(key, { id: column.id && !taken.has(column.id) ? column.id : null, title: column.title })
+      byTitle.set(key, { id: column.id && !taken.has(column.id) ? column.id : nextId('c'), title: column.title })
     }
     const byName = new Map()
     for (const label of Array.isArray(stored.labels) ? stored.labels : []) {
@@ -1255,13 +1261,22 @@ export function apply(ctx) {
       renameSync(source, archive)
     } catch {
       // A rename across a boundary fails; writing the bytes back and removing
-      // the original leaves the same evidence with a different inode.
+      // the original leaves the same evidence with a different inode. The bytes
+      // are the evidence: a run that left them in the archive but could not
+      // remove the original is recoverable, a run that lost them is not.
       try {
-        writeFileSync(archive, text)
+        if (!existsSync(archive)) writeFileSync(archive, text)
         unlinkSync(source)
       } catch (err) {
-        console.log('dsh-kanban: Legacy board could not be archived: ' + ((err && err.message) || err))
-        return { ran: false, reason: 'archive-failed', moved, quarantined: quarantine.length }
+        void err
+        if (!existsSync(archive)) {
+          return { ran: false, reason: 'archive-failed', moved, quarantined: quarantine.length }
+        }
+        try {
+          unlinkSync(source)
+        } catch {
+          // Nothing left to remove is the desired end state.
+        }
       }
     }
     console.log(
@@ -1299,6 +1314,14 @@ export function apply(ctx) {
     return legacyRun
   }
 
+  // Start the upgrade pass when the module loads instead of on the first board
+  // read, so the first kanban_get does not wait for the whole partition.
+  if (existsSync(join(globalBoardDir(), BOARD_FILE))) {
+    setImmediate(() => {
+      void ensureLegacyMigration()
+    })
+  }
+
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
   const boardOf = async (workspace, session) => {
     const key = workspaceKey(workspace)
@@ -1320,8 +1343,9 @@ export function apply(ctx) {
         readOnlyReason: null,
       }
       // One partition pass for a store written by an older plugin, before this
-      // workspace reads anything, so no board can load half-migrated data.
-      await ensureLegacyMigration()
+      // workspace reads anything, so no board can load half-migrated data. An
+      // install that never had the shared board skips the check entirely.
+      if (existsSync(join(globalBoardDir(), BOARD_FILE))) await ensureLegacyMigration()
       const fs = getFs()
       const target = await targetOf(workspace)
       let migrated = false
