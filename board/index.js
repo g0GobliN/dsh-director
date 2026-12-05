@@ -711,6 +711,12 @@ export function apply(ctx) {
       names.add(name)
     }
   }
+  let sharedLanesWrites = Promise.resolve()
+  const enqueueSharedLanes = (work) => {
+    const run = sharedLanesWrites.then(work)
+    sharedLanesWrites = run.then(() => {}, () => {})
+    return run
+  }
   const syncSharedLanes = async (session, board) => {
     const fs = getFs()
     const target = await lanesTarget()
@@ -1008,8 +1014,15 @@ export function apply(ctx) {
   // evidence is not decisive and the card must be quarantined instead.
   const routeLegacyCard = (card, roots) => {
     const workspaceId = card && typeof card.workspaceId === 'string' ? card.workspaceId.trim() : ''
-    if (workspaceId) return { destination: workspaceKey({ id: workspaceId }), reason: 'workspace-id' }
+    const knownIds = new Set([...roots.values()].map((entry) => entry.id).filter(Boolean))
+    if (workspaceId && knownIds.has(workspaceId)) {
+      return { destination: workspaceKey({ id: workspaceId }), reason: 'workspace-id' }
+    }
     const markers = repoMarkers(card)
+    if (workspaceId && markers.length === 0) {
+      // A stale id names no workspace here, and no repository backs it up.
+      return { destination: null, reason: 'unknown-workspace-id:' + workspaceId }
+    }
     if (markers.length === 0) return { destination: null, reason: 'no-repository' }
     const resolved = []
     for (const marker of markers) {
@@ -1134,10 +1147,7 @@ export function apply(ctx) {
     }
     if (!text.trim()) return { ran: false, reason: 'legacy-board-empty' }
     const parsed = parseBoardText(text)
-    if (!parsed.ok) {
-      console.log('dsh-kanban: Legacy board was not migrated: ' + parsed.kind)
-      return { ran: false, reason: 'legacy-board-' + parsed.kind }
-    }
+    if (!parsed.ok) return { ran: false, reason: 'legacy-board-' + parsed.kind }
     const legacy = parsed.data
     const journalFile = join(boardsRoot(), LEGACY_JOURNAL)
     const journal = readJsonSync(journalFile)
@@ -1154,7 +1164,6 @@ export function apply(ctx) {
     const routed = { ...recorded }
     const byDestination = new Map()
     const quarantine = []
-    let alreadyRouted = 0
     for (const card of legacy.cards) {
       // A resumed pass trusts the decision it journalled last time and skips a
       // card that already reached its destination, so a crash between the
@@ -1176,13 +1185,11 @@ export function apply(ctx) {
       const target = join(storeRootForKey(decision.destination), BOARD_FILE)
       const stored = readJsonSync(target)
       if (stored && Array.isArray(stored.cards) && stored.cards.some((entry) => entry && entry.id === card.id)) {
-        alreadyRouted += 1
         continue
       }
       if (!byDestination.has(decision.destination)) byDestination.set(decision.destination, [])
       byDestination.get(decision.destination).push(card)
     }
-    void alreadyRouted
     let moved = 0
     for (const [key, cards] of byDestination) {
       moved += mergeCardsInto(join(storeRootForKey(key), BOARD_FILE), cards, legacy)
@@ -1208,7 +1215,7 @@ export function apply(ctx) {
       writeJsonSync(file, board)
       appendQuarantineReport(quarantine)
     }
-    mergeLanesFrom(legacy)
+    await enqueueSharedLanes(() => mergeLanesFrom(legacy))
     writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
     const archive = source + '.migrated-' + stamp
     if (existsSync(archive)) {
@@ -1250,9 +1257,11 @@ export function apply(ctx) {
     // A pass that could not decide yet must be retried when more evidence
     // exists, so only a pass that ran (or found nothing) is remembered.
     promise.then((outcome) => {
-      if (outcome && outcome.ran === false && (outcome.reason === 'no-workspace-roots' || outcome.reason === 'failed')) {
-        if (legacyMigration === promise) legacyMigration = null
-      }
+      // Only the terminal "nothing to migrate" outcomes are remembered; a
+      // source that could not be read or written is retried on the next load.
+      const terminal = !outcome || outcome.ran === true
+        || outcome.reason === 'no-legacy-board' || outcome.reason === 'legacy-board-empty'
+      if (!terminal && legacyMigration === promise) legacyMigration = null
     })
     return promise
   }
@@ -1408,7 +1417,7 @@ export function apply(ctx) {
       // The file now carries this board, including a pending migration receipt,
       // so the next load recognises the import as done.
       board.migrationPersisted = true
-      await syncSharedLanes(session, board)
+      await enqueueSharedLanes(() => syncSharedLanes(session, board))
       return true
     } catch (err) {
       console.log('dsh-kanban: Save failed ' + key + ': ' + ((err && err.message) || err))
