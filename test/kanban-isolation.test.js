@@ -460,3 +460,55 @@ test('the live shared board partitions by its recorded repositories', async (t) 
   const sourceBoard = readJson(source)
   assert.equal(ids.length, sourceBoard.cards.length, 'every source card is accounted for exactly once')
 })
+
+test('a completed journal finishes the cleanup instead of partitioning again', async () => {
+  const home = temp('director-kanban-cleanup-home-')
+  const dirB = temp('director-kanban-cleanup-b-')
+  const papers = [{ id: 'ws-cleanup-b', path: dirB, title: 'Cleanup B' }]
+  mkdirSync(join(home, 'workspaces', papers[0].id), { recursive: true })
+  writeFileSync(
+    join(home, 'workspaces', papers[0].id, 'workspace.json'),
+    JSON.stringify({ id: papers[0].id, root: dirB }),
+  )
+  writeFileSync(
+    join(home, BOARD_FILE),
+    JSON.stringify({
+      schemaVersion: 8,
+      completedColumnId: null,
+      columns: [{ id: 'c1', title: 'Todo' }],
+      labels: [],
+      cards: [
+        {
+          id: 'k-cleanup',
+          columnId: 'c1',
+          title: 'Cleanup card',
+          note: 'Repo ' + dirB,
+          label: null,
+          priority: 'medium',
+          dueDate: null,
+          completedAt: null,
+          createdAt: '2026-11-02T10:00:00.000Z',
+          images: [],
+          comments: [],
+        },
+      ],
+      activities: [],
+      settings: { retentionHours: 48 },
+    }),
+  )
+
+  const first = rig(home, papers)
+  await first.open('ws-cleanup-b').run('kanban_get')
+  const archive = readdirSync(home).find((name) => name.startsWith(BOARD_FILE + '.migrated-'))
+  assert.ok(archive, 'the pass archived the source')
+  // A crash between the journal and the unlink leaves the source behind next to
+  // a completed journal; the next load must finish that step, not partition again.
+  cpSync(join(home, archive), join(home, BOARD_FILE))
+
+  const restarted = await import('../board/index.js?cleanup=' + Date.now())
+  const afterRestart = rig(home, papers, restarted.apply)
+  await afterRestart.open('ws-cleanup-b').run('kanban_get')
+  assert.equal(existsSync(join(home, BOARD_FILE)), false, 'a completed journal removes the leftover source')
+  const store = readJson(join(storeOf(home, 'ws-cleanup-b'), BOARD_FILE))
+  assert.equal(store.cards.length, 1, 'the card stays exactly once')
+})

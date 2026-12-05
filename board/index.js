@@ -1260,7 +1260,14 @@ export function apply(ctx) {
     if (!parsed.ok) return { ran: false, reason: 'legacy-board-' + parsed.kind }
     const legacy = parsed.data
     const journalFile = join(boardsRoot(), LEGACY_JOURNAL)
-    const journal = await readJsonAsync(journalFile)
+    let journal = await readJsonAsync(journalFile)
+    if (journal && journal.completedAt) {
+      // The pass is already complete: finish the one step a crash can leave
+      // behind (removing an archived source) instead of partitioning again.
+      const archive = journal.archive || source + '.migrated-' + journal.stamp
+      if (existsSync(source)) await removeLegacySource(source, archive, text)
+      return { ran: true, moved: 0, quarantined: 0, archive, reason: 'already-complete' }
+    }
     const stamp = journal && journal.source === source && journal.stamp ? journal.stamp : timestamp()
     // Decisions are journalled only after their destination accepted the cards
     // (see the merge loop below): a provisional entry written here would tell a
@@ -1358,7 +1365,7 @@ export function apply(ctx) {
     }
     await writeJsonAsync(
       journalFile,
-      { version: 1, source, stamp, completedAt: new Date().toISOString(), routed },
+      { version: 1, source, stamp, archive, completedAt: new Date().toISOString(), routed },
       { id: 'legacy-journal', path: boardsRoot() },
     )
     await removeLegacySource(source, archive, text)
@@ -1393,14 +1400,6 @@ export function apply(ctx) {
         })
     }
     return legacyRun
-  }
-
-  // Start the upgrade pass when the module loads instead of on the first board
-  // read, so the first kanban_get does not wait for the whole partition.
-  if (existsSync(join(globalBoardDir(), BOARD_FILE))) {
-    setImmediate(() => {
-      void ensureLegacyMigration()
-    })
   }
 
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
