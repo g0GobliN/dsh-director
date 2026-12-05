@@ -119,3 +119,50 @@ test('a dependency completed in another workspace does not release a local task'
   a.updateTask(shared.id, { status: 'COMPLETED' }, 'owner')
   assert.equal(b.nextQueued(), null, 'completing it elsewhere changes nothing here')
 })
+
+test('a task this store never held is refused, not spent', () => {
+  const { a, b } = pair('absence')
+  const foreign = a.addTask({ subject: 'Only in the left workspace', status: 'RUNNING' })
+
+  // The record exists in the other workspace: the id is real and must not be
+  // spendable here.
+  assert.throws(
+    () => b.acquire({ agentId: 'coder', taskId: foreign.id }),
+    /is not in this workspace/,
+    'a task id from another store is refused'
+  )
+  // The record exists nowhere: absence is not permission either.
+  assert.throws(
+    () => b.acquire({ agentId: 'coder', taskId: 'task_that_never_existed' }),
+    /is not in this workspace/,
+    'an unknown task id is refused'
+  )
+  assert.equal(b.activeWorkers().length, 0, 'no slot was spent on either')
+})
+
+test('deleting a task this store never held reports that nothing was deleted', () => {
+  const { a, b } = pair('delete-absence')
+  const foreign = a.addTask({ subject: 'Only in the left workspace', status: 'PENDING' })
+
+  // The id belongs to the other workspace and is not in this store, so nothing
+  // here was deleted: the call must not report a purge it never performed.
+  assert.deepEqual(
+    b.deleteTask(foreign.id),
+    { id: foreign.id, deleted: false, reason: 'no such task' }
+  )
+  assert.deepEqual(
+    b.deleteTask('task_that_never_existed'),
+    { id: 'task_that_never_existed', deleted: false, reason: 'no such task' }
+  )
+  assert.equal(a.getTask(foreign.id)?.id, foreign.id, 'the other store keeps its record')
+})
+
+test('releasing by an empty child id releases nothing', () => {
+  const { a } = pair('release-empty')
+  const task = a.addTask({ subject: 'Running', status: 'RUNNING' })
+  const worker = a.acquire({ agentId: 'coder', taskId: task.id }).worker
+
+  assert.equal(a.releaseByChild(null).released, false)
+  assert.equal(a.releaseByChild('').released, false)
+  assert.equal(a.activeWorkers()[0].id, worker.id, 'the worker keeps its slot')
+})

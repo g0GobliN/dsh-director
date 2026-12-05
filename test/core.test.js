@@ -8,9 +8,12 @@ import { jsonSafe } from '../lib/json.js'
 import { cardNote } from '../lib/kanban.js'
 import { ceoSection, workerPrompt } from '../lib/prompt.js'
 
-function workspace() {
+function workspace({ tasks = [] } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'director-test-'))
   const company = createCompany({ home })
+  // A slot may only be reserved for a task the store holds, so a test that
+  // speaks about tasks seeds them by id.
+  for (const id of tasks) company.addTask({ id, subject: `task ${id}`, status: 'RUNNING' })
   return { home, company, dispose: () => rmSync(home, { recursive: true, force: true }) }
 }
 
@@ -27,7 +30,7 @@ test('default worker limit is two and persists across reloads', () => {
 })
 
 test('slots are atomic: two workers run, a third is denied', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     const first = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
     const second = company.acquire({ agentId: 'qa', sessionId: 's1', taskId: 't2' })
@@ -47,7 +50,7 @@ test('slots are atomic: two workers run, a third is denied', () => {
 })
 
 test('duplicate assignment of the same agent in one session is refused', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     assert.equal(company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' }).ok, true)
     const duplicate = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't2' })
@@ -59,7 +62,7 @@ test('duplicate assignment of the same agent in one session is refused', () => {
 })
 
 test('queued tasks start when the limit rises and respect priority', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     const first = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
     const low = company.addTask({ subject: 'low', assignee: 'qa', status: 'QUEUED', priority: 'low' })
@@ -79,7 +82,7 @@ test('queued tasks start when the limit rises and respect priority', () => {
 })
 
 test('lowering the limit keeps running workers until they finish', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     const a = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
     const b = company.acquire({ agentId: 'qa', sessionId: 's1', taskId: 't2' })
@@ -97,7 +100,7 @@ test('lowering the limit keeps running workers until they finish', () => {
 })
 
 test('worker slots are released by child id and stale detection works', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     const acquired = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
     company.attachChild(acquired.worker.id, 'child-1')
@@ -307,7 +310,7 @@ test('a live child is never reconciled, however old its heartbeat is', () => {
 })
 
 test('maxPerAgent defaults to one and queues a second worker for the same specialist', () => {
-  const { company, dispose } = workspace()
+  const { company, dispose } = workspace({ tasks: ['t1', 't2', 't3', 't4'] })
   try {
     assert.equal(company.config.maxPerAgent, 1)
     const first = company.acquire({ agentId: 'coder', sessionId: 's1', taskId: 't1' })
@@ -733,8 +736,10 @@ test('a finished or hand-edited card frees its slot without waiting for a heartb
     assert.equal(released[0].taskId, task.id)
     assert.equal(company.availableSlots(), company.config.maxWorkers)
     // A worker whose card was deleted is just as closed.
-    const orphan = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: 'task-deleted' })
+    const doomed = company.addTask({ subject: 'Deleted while running', assignee: 'qa', status: 'RUNNING' })
+    const orphan = company.acquire({ agentId: 'qa', sessionId: 's2', taskId: doomed.id })
     assert.equal(orphan.ok, true)
+    company.deleteTask(doomed.id)
     assert.equal(company.releaseClosedWorkers().length, 1)
     assert.equal(company.availableSlots(), company.config.maxWorkers)
   } finally {
