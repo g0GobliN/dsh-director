@@ -1043,13 +1043,18 @@ export function apply(ctx) {
     if (!identities.length) return { destination: null, reason: 'workspace-identity-unknown:' + deepest[0].root }
     return { destination: workspaceKey({ id: identities[0] }), reason: 'repository:' + candidate }
   }
-  const mergeLanesFrom = (source) => {
+  const mergeLanesFrom = async (source) => {
     if (!source) return
     const columns = Array.isArray(source.columns) ? source.columns.filter((c) => c && typeof c.title === 'string' && c.title.trim()) : []
     const labels = Array.isArray(source.labels) ? source.labels.filter((l) => l && typeof l.name === 'string' && l.name.trim()) : []
     if (!columns.length && !labels.length) return
-    const file = join(globalBoardDir(), LANES_FILE)
-    const stored = readJsonSync(file) || {}
+    const fs = getFs()
+    const target = await lanesTarget()
+    if (!fs || !target) return
+    // Read and write through the host fs and the same policy as syncSharedLanes:
+    // lanes.json sits in the shared root, so an unconditional writeJsonSync here
+    // could clobber a list another workspace had just added.
+    const stored = (await readSharedLanes()) || { columns: [], labels: [] }
     const byTitle = new Map()
     for (const column of Array.isArray(stored.columns) ? stored.columns : []) {
       if (column && typeof column.title === 'string') byTitle.set(laneKey(column), { id: column.id, title: column.title })
@@ -1069,7 +1074,13 @@ export function apply(ctx) {
       if (byName.has(name)) continue
       byName.set(name, { name: label.name, color: normColor(label.color) })
     }
-    writeJsonSync(file, { columns: [...byTitle.values()], labels: [...byName.values()], updatedAt: new Date().toISOString() })
+    await fs.writeText(
+      target,
+      JSON.stringify({ columns: [...byTitle.values()], labels: [...byName.values()], updatedAt: new Date().toISOString() }, null, 2),
+      undefined,
+      undefined,
+      writePolicyFor({ id: 'shared-lists', path: globalBoardDir() }),
+    )
   }
   const mergeCardsInto = (file, cards, legacy) => {
     const stored = readJsonSync(file)
@@ -1127,10 +1138,16 @@ export function apply(ctx) {
     } catch {
       existing = '# Legacy card quarantine\n\nCards recovered from a shared board whose repository could not be established with evidence.\nEach card is kept exactly as it was; resolve it by hand and move it into the right workspace store.\n\n'
     }
+    const reported = new Set()
+    for (const match of existing.matchAll(/^- (\S+) — /gm)) reported.add(match[1])
     const lines = []
     for (const entry of entries) {
-      const line = '- ' + entry.id + ' — ' + entry.reason
-      if (!existing.includes(line)) lines.push(line)
+      // Dedupe by card id, not by the whole line: a resumed pass may reach the
+      // same card with a different reason, and the report must not grow a second
+      // line for a card it already lists.
+      if (reported.has(entry.id)) continue
+      reported.add(entry.id)
+      lines.push('- ' + entry.id + ' — ' + entry.reason)
     }
     if (!lines.length) return
     writeFileSync(file, existing.replace(/\n*$/, '\n') + lines.join('\n') + '\n')
@@ -1215,7 +1232,7 @@ export function apply(ctx) {
       writeJsonSync(file, board)
       appendQuarantineReport(quarantine)
     }
-    await enqueueSharedLanes(() => mergeLanesFrom(legacy))
+    await enqueueSharedLanes(async () => mergeLanesFrom(legacy))
     writeJsonSync(journalFile, { version: 1, source, stamp, completedAt: new Date().toISOString(), routed })
     const archive = source + '.migrated-' + stamp
     if (existsSync(archive)) {
@@ -1246,24 +1263,26 @@ export function apply(ctx) {
     )
     return { ran: true, moved, quarantined: quarantine.length, archive, reason: 'migrated' }
   }
+  const MIGRATION_RETRY_MS = 30_000
+  let legacyRetryAt = 0
   const ensureLegacyMigration = () => {
-    if (!legacyMigration) {
-      legacyMigration = migrateLegacyBoard().catch((err) => {
+    // A pass that could not decide yet (no workspace roots known, a read or a
+    // write failure) must be retried once more evidence exists, but retrying it
+    // on every workspace load would re-read the whole legacy board each time.
+    if (legacyMigration && Date.now() < legacyRetryAt) return legacyMigration
+    if (!legacyMigration || legacyRetryAt !== Infinity) {
+      const promise = migrateLegacyBoard().catch((err) => {
         console.log('dsh-kanban: Legacy board migration failed: ' + ((err && err.message) || err))
         return { ran: false, reason: 'failed' }
       })
+      legacyMigration = promise
+      promise.then((outcome) => {
+        const terminal = !outcome || outcome.ran === true
+          || outcome.reason === 'no-legacy-board' || outcome.reason === 'legacy-board-empty'
+        legacyRetryAt = terminal ? Infinity : Date.now() + MIGRATION_RETRY_MS
+      })
     }
-    const promise = legacyMigration
-    // A pass that could not decide yet must be retried when more evidence
-    // exists, so only a pass that ran (or found nothing) is remembered.
-    promise.then((outcome) => {
-      // Only the terminal "nothing to migrate" outcomes are remembered; a
-      // source that could not be read or written is retried on the next load.
-      const terminal = !outcome || outcome.ran === true
-        || outcome.reason === 'no-legacy-board' || outcome.reason === 'legacy-board-empty'
-      if (!terminal && legacyMigration === promise) legacyMigration = null
-    })
-    return promise
+    return legacyMigration
   }
 
   // Cache initialization promises; publish only after reads, migrations and defaults finish.
