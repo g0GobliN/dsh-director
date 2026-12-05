@@ -373,9 +373,17 @@ test('a completed journal from the previous format is re-run and rewritten', () 
     problems: [],
   })
 
+  // A move the old pass never finished must not be trusted either.
+  writeJson(join(root, 'tasks', 'task_v1.json'), { id: 'task_v1', subject: 'Recorded as moved, still here' })
+  const journalPath = join(root, 'migration.json')
+  const seeded = readJson(journalPath)
+  seeded.moved = { 'tasks/task_v1.json': 'workspaces/ghost/tasks/task_v1.json' }
+  writeJson(journalPath, seeded)
+
   const hub = new WorkspaceHub({ root })
   const result = hub.migrate({ snapshot: false })
 
+  assert.equal(result.journal.moved['tasks/task_v1.json'], undefined, 'a move whose destination is gone is re-run')
   assert.equal(result.alreadyComplete, false, 'a version-1 stamp is never trusted')
   const written = readJson(join(root, 'migration.json'))
   assert.equal(written.version, 2, 'the downgrade reaches the file even when nothing needs moving')
